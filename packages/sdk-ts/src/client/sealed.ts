@@ -21,14 +21,40 @@
 //     without a network connection.
 //   - `submitSealed` — phase 2, the online orchestrator: exact-size quote
 //     (Arweave transaction ids are fixed-width, so the record size is known
-//     before any upload) → price-cap check → per-item ciphertext upload under
-//     a deterministic idempotency key → quote refresh when a slow upload
-//     outlived the price lock → encode (optionally sign) → publish. Every
-//     error raised after a completed upload carries the finished
-//     `UploadReceipt`s (`SubmitSealedError.uploads`), so a retry resumes from
-//     persisted receipts instead of re-paying storage.
+//     before any upload) → price-cap check → per-item ciphertext upload →
+//     quote refresh when a slow upload outlived the price lock → encode
+//     (optionally sign) → publish. Storage is paid work, so a failure hands
+//     back everything a retry needs to skip what was already done: the
+//     prepared seal, the receipts of the finished uploads, the session of an
+//     upload that was cut short, and the record bytes once they exist (see
+//     `SubmitSealedError`).
 //   - `publishSealed` — the one-shot convenience wrapper: `sealPrepare`
-//     followed by `submitSealed` in a single call.
+//     followed by `submitSealed` in a single call. Its error carries the same
+//     material, prepared seal included, and the retry is the same call with
+//     that error added (`retry`), so it never encrypts twice.
+//
+// # Retrying a failed submit
+//
+// A retry must not turn one publish into two. Two rules keep it from doing so,
+// and the inputs are shaped so that following them takes no thought:
+//
+//   - Once the record bytes exist (`SubmitSealedError.recordBytes`), the retry
+//     publishes exactly those bytes. A gateway recognises record bytes it has
+//     accepted before, so a publish that did get through the first time, with
+//     only its answer lost, is not made or paid for again. Assembling the
+//     record a second time is not the same thing: a signer may sign
+//     differently each time, and then the bytes differ.
+//   - Until they exist, the retry runs with the same signer, `supersedes` and
+//     price cap as the first call, or it would publish another record.
+//
+// `submitSealed` takes the three things the error holds as `uploaded`,
+// `uploadSession` and `recordBytes`, next to the unchanged rest of its input.
+// The one-shot calls take the error itself, as `retry`, next to their
+// unchanged input.
+//
+// The passphrase path (`passphraseSealPrepare`, `submitPassphraseSealed`, …)
+// has the same two phases and goes through the same submit code; only what is
+// sealed and how the record is assembled differ.
 //
 // # The portable artifact: `prepared_seal_json_v1`
 //
@@ -44,22 +70,37 @@
 //     with the `prepared_sha256` member itself omitted. `preparedSealFromJson`
 //     recomputes and verifies it, rejecting a corrupted artifact.
 //   - Each `item_id` is the lowercase-hex SHA-256 of that item's ciphertext.
-//   - The deterministic per-item upload idempotency key is
-//     `"seal1-" + prepared_sha256[..32] + "-" + <item index>`, so a
-//     crash-and-retry can never double-pay for the same ciphertext upload.
+//
+// A passphrase seal has its own document, `prepared_passphrase_seal_json_v1`
+// (`preparedPassphraseSealToJson` / `preparedPassphraseSealFromJson`), built by
+// the same rules. It has no `kem` member, and each item's envelope carries a
+// `passphrase` block (`alg`, `params`, `salt`) in place of the recipient slots.
+// Neither document holds a secret: no passphrase, no content key, no plaintext.
 
+import { encodeCanonicalCbor, type CanonicalCborValue } from '@cardanowall/crypto-core/cbor';
 import { sha256 } from '@cardanowall/crypto-core/hash';
 import {
   eciesSealedPoeWrap,
+  MAX_DECODED_ENVELOPE_BYTES,
+  MAX_SLOTS,
   passphraseSealedPoeSeal,
+  PASSPHRASE_ARGON2_CEILING,
+  PASSPHRASE_ARGON2_M_MIN,
+  PASSPHRASE_ARGON2_P_MIN,
+  PASSPHRASE_ARGON2_T_MIN,
   SEALED_POE_AEAD,
+  sealedEnvelopeEncodedLength,
+  TAG_SIZE,
   type PassphraseParams,
   type PassphraseSealedPoeOutput,
   type SealedEnvelope,
   type SealedKem,
 } from '@cardanowall/crypto-core/sealed-poe';
 import {
-  encodePoeRecord,
+  eciesSealedPoeWrapDeterministic,
+  passphraseSealedPoeSealDeterministic,
+} from '@cardanowall/crypto-core/testing';
+import {
   isArweaveTxUri,
   isFetchSetUri,
   type EncryptionEnvelope,
@@ -69,6 +110,7 @@ import {
 import { COSE_SIGN1_PATH1_BYTES, estimateRecordBytes, type RecordShape } from '../estimate/index';
 import { bytesToHex } from '../hex';
 import { InvalidUploadReceiptError } from './invalid-upload-receipt-error';
+import { requestQuote, submitRecord } from './poe-wire';
 import {
   arweaveUriPlaceholder,
   assertSigner,
@@ -76,16 +118,22 @@ import {
   enforceMaxUsdMicros,
   hashContent,
   normalizeMaxUsdMicros,
-  postPublish,
-  postQuote,
   quoteIsFresh,
-  refreshQuoteIfStale,
+  quotedUsdMicros,
+  quoteToPublishWith,
   resolveHashAlgs,
   toBytes,
-  uploadBlob,
-  type ResolvedPublishConfig,
 } from './publish';
-import type { PublishResponse, QuoteInput, QuoteResponse, Signer, SupportedHashAlg } from './types';
+import { isCharge, ResumableUploadError, sessionLeftBy, uploadResumable } from './resumable-upload';
+import type { GatewayTransport } from './transport';
+import type {
+  PublishResponse,
+  QuoteInput,
+  QuoteResponse,
+  Signer,
+  SupportedHashAlg,
+  UploadResumableResult,
+} from './types';
 
 /** The Label 309 passphrase-KDF identifier carried in the on-chain `enc` block. */
 const PASSPHRASE_KDF_ARGON2ID = 'argon2id';
@@ -93,10 +141,8 @@ const PASSPHRASE_KDF_ARGON2ID = 'argon2id';
 /** The version literal of the portable prepared-seal serialization. */
 export const PREPARED_SEAL_JSON_VERSION = 'prepared_seal_json_v1';
 
-// The prefix of the deterministic per-item upload idempotency key, and how
-// many leading hex characters of `prepared_sha256` the key carries.
-const SEAL_UPLOAD_KEY_PREFIX = 'seal1-';
-const UPLOAD_KEY_FINGERPRINT_CHARS = 32;
+/** The version literal of the portable prepared passphrase-seal serialization. */
+export const PREPARED_PASSPHRASE_SEAL_JSON_VERSION = 'prepared_passphrase_seal_json_v1';
 
 const X25519_PUBLIC_KEY_LENGTH = 32;
 const MLKEM768X25519_PUBLIC_KEY_LENGTH = 1216;
@@ -136,7 +182,10 @@ export class SealPrepareError extends Error {
   }
 }
 
-/** A failure to parse or verify a `prepared_seal_json_v1` document. */
+/**
+ * A failure to parse or verify a portable prepared-seal document, of either
+ * kind (`prepared_seal_json_v1` or `prepared_passphrase_seal_json_v1`).
+ */
 export class PreparedSealJsonError extends Error {
   /**
    * What failed:
@@ -174,29 +223,94 @@ export class PreparedSealJsonError extends Error {
 }
 
 /**
- * The terminal error of `submitSealed` / `publishSealed`.
+ * A chunked ciphertext upload that stopped before its end and is still on the
+ * gateway. Passed back through `uploadSession` on the retry, the item it
+ * names is continued from the chunks already stored instead of sent again.
+ */
+export interface SealedUploadSession {
+  /** The prepared item the session uploads (`PreparedSealItem.itemId`). */
+  readonly itemId: string;
+  /** The gateway's id of the upload session. */
+  readonly sessionId: string;
+}
+
+/**
+ * The terminal error of the sealed submit and publish calls, for both the
+ * recipient and the passphrase path.
  *
- * Storage uploads are paid work, so an error raised after any upload
- * completed carries the finished `UploadReceipt`s: persist them and pass them
- * back via `SubmitSealedInput.uploaded` on the retry, and the
- * already-uploaded ciphertexts are never paid for again. The underlying
- * failure rides on the standard `cause` property.
+ * Sealing is randomized and storage is paid, so the error carries everything
+ * that already exists and a retry can reuse. A two-phase caller repeats its
+ * call with `uploads`, `uploadSession` and `recordBytes` added (as `uploaded`,
+ * `uploadSession` and `recordBytes`); a one-shot caller repeats its call with
+ * the error added (as `retry`). Nothing is encrypted again, finished uploads
+ * are skipped, an interrupted one continues, and a record that was already
+ * assembled is published as it is. The underlying failure rides on the
+ * standard `cause` property.
+ *
+ * ```ts
+ * try {
+ *   await client.poe.submitSealed(input);
+ * } catch (error) {
+ *   if (!(error instanceof SubmitSealedError)) throw error;
+ *   await client.poe.submitSealed({
+ *     ...input,
+ *     uploaded: error.uploads,
+ *     uploadSession: error.uploadSession,
+ *     recordBytes: error.recordBytes,
+ *   });
+ * }
+ * ```
  */
 export class SubmitSealedError extends Error {
   /**
-   * Receipts for every ciphertext durably uploaded before the failure — the
-   * caller-passed receipts that validated plus those completed during this
-   * call, in item order.
+   * The prepared seal the call worked on. Absent only when preparing itself
+   * failed (a one-shot call whose input could not be sealed), in which case
+   * nothing was sent anywhere.
+   */
+  readonly prepared: PreparedSeal | PreparedPassphraseSeal | undefined;
+  /**
+   * Receipts for every ciphertext stored before the failure: the caller-passed
+   * receipts that validated plus those completed during this call, in item
+   * order.
    */
   readonly uploads: ReadonlyArray<UploadReceipt>;
+  /**
+   * The chunked upload that is still unfinished on the gateway, when there is
+   * one: the session this call left, or the one it was given and did not get
+   * to (a call that fails before its uploads hands the session back as it
+   * came).
+   */
+  readonly uploadSession: SealedUploadSession | undefined;
+  /**
+   * The exact record bytes the call was about to publish, once they existed
+   * (every item uploaded, the record assembled and, if asked, signed), or
+   * the bytes it was given to publish. A retry publishes these and assembles
+   * nothing.
+   */
+  readonly recordBytes: Uint8Array | undefined;
 
-  constructor(uploads: ReadonlyArray<UploadReceipt>, cause: unknown) {
-    const detail = cause instanceof Error ? `: ${cause.message}` : '';
-    super(`sealed submit failed with ${uploads.length} completed upload receipt(s)${detail}`, {
-      cause,
-    });
+  constructor(details: {
+    readonly prepared?: PreparedSeal | PreparedPassphraseSeal | undefined;
+    readonly uploads: ReadonlyArray<UploadReceipt>;
+    readonly uploadSession?: SealedUploadSession | undefined;
+    readonly recordBytes?: Uint8Array | undefined;
+    readonly cause: unknown;
+  }) {
+    // The message lists only what this error actually holds, so a log line
+    // never suggests a receipt or a session that is not there.
+    const held: string[] = [];
+    if (details.prepared !== undefined) held.push('the prepared seal');
+    if (details.uploads.length > 0) held.push(`${details.uploads.length} upload receipt(s)`);
+    if (details.uploadSession !== undefined) held.push('one unfinished upload session');
+    if (details.recordBytes !== undefined) held.push('the record bytes');
+    const reason = details.cause instanceof Error ? `: ${details.cause.message}` : '';
+    const carried = held.length === 0 ? 'nothing to resume from' : `carries ${held.join(', ')}`;
+    super(`sealed submit failed${reason} (${carried})`, { cause: details.cause });
     this.name = 'SubmitSealedError';
-    this.uploads = uploads;
+    this.prepared = details.prepared;
+    this.uploads = details.uploads;
+    this.uploadSession = details.uploadSession;
+    this.recordBytes = details.recordBytes;
   }
 }
 
@@ -213,7 +327,7 @@ export interface SealPrepareItem {
   readonly content: Uint8Array | string;
 }
 
-/** Input to `sealPrepare` / `sealPrepareWithRng`. */
+/** Input to `sealPrepare`. */
 export interface SealPrepareInput {
   /**
    * The plaintext items to seal (1..=N). Every item is sealed to the same
@@ -256,43 +370,106 @@ export interface QuotePreparedSealInput {
   readonly supersedes?: string;
 }
 
-/** Input to `submitSealed`. */
-export interface SubmitSealedInput {
-  /** The prepared seal to submit. */
-  readonly prepared: PreparedSeal;
+/**
+ * What a sealed submit takes besides the prepared seal itself. Shared by the
+ * recipient and the passphrase path.
+ */
+export interface SealedSubmitOptions {
   /** The optional record-level signer. */
   readonly signer?: Signer;
   /**
-   * Refuse to publish when the quoted price exceeds this many USD
-   * micro-cents (1 USD = 1,000,000), given as a `bigint` or a decimal
-   * string. Enforced against the initial quote and again against any
-   * refreshed quote — FX may move while an upload runs, and the cap is a
-   * promise about what gets spent.
+   * Refuse to publish when the price exceeds this many USD micro-cents
+   * (1 USD = 1,000,000), given as a `bigint` or a decimal string. The cap is
+   * a promise about what gets spent, and it is checked before each step that
+   * spends. Before each ciphertext, against what storage was charged so far,
+   * plus a forecast for the ciphertexts still to come (their share, by size,
+   * of the storage part of the quote), plus what the publish will charge (the
+   * network and service parts of the quote it consumes): see
+   * {@link priceWhileStoring}. And before the publish, against what storing
+   * every item was charged plus what the publish charges: see
+   * {@link priceAfterStoring}. One upload can still cost more than was
+   * forecast for it: the gateway names its charge only afterwards, and nothing
+   * further is spent.
    */
   readonly maxUsdMicros?: bigint | string;
   /**
-   * An optional prior price preview (from `quotePreparedSeal`). A still-fresh
-   * preview is consumed as the price lock; a stale one is silently replaced
-   * by a fresh internal quote.
+   * An optional prior price preview (from the matching quote call). While it
+   * is still fresh it is consumed as the price lock. It is also the price the
+   * caller agreed to: unless `maxUsdMicros` says otherwise, its `amount` is
+   * the cap, so when the preview has to be replaced by a new quote and the new
+   * price is higher, the submit stops with `MaxUsdExceededError` instead of
+   * spending more than was shown.
    */
   readonly quote?: QuoteResponse;
   /** The 64-hex transaction hash of the record this one supersedes. */
   readonly supersedes?: string;
-  /** Optional idempotency key for the publish call. */
-  readonly idempotencyKey?: string;
   /**
    * The intended chunk size in bytes for the ciphertext uploads. Omitted
-   * uses the resumable helper's default; the server's `max_chunk_bytes`
-   * always clamps it down when tighter.
+   * uses the upload helper's default; the server's `max_chunk_bytes` always
+   * clamps it down when tighter.
    */
   readonly chunkBytes?: number;
   /**
-   * Receipts from a previous attempt's completed uploads. Each is validated
-   * against the prepared material (its `itemId` must belong to the prepared
-   * set, its `ciphertextSha256` and `bytes` must match the prepared
-   * ciphertext); a validated receipt's item skips the upload.
+   * Receipts of uploads a previous attempt completed
+   * (`SubmitSealedError.uploads`). Each is validated against the prepared
+   * material (its `itemId` must belong to the prepared set, its
+   * `ciphertextSha256` and `bytes` must match the prepared ciphertext); a
+   * validated receipt's item skips the upload.
    */
   readonly uploaded?: ReadonlyArray<UploadReceipt>;
+  /**
+   * The record bytes a previous attempt had assembled and could not publish
+   * (`SubmitSealedError.recordBytes`). When given, exactly these bytes are
+   * published: nothing is uploaded, assembled or signed, and `signer` and
+   * `supersedes` are not consulted. Every item needs its receipt in
+   * `uploaded`, since the record already names where each ciphertext is. A
+   * new quote is taken for the bytes and held to the same cap. Passing them
+   * is what keeps a retry from publishing a second, different record when
+   * the first publish got through and only its answer was lost.
+   */
+  readonly recordBytes?: Uint8Array | undefined;
+  /**
+   * The chunked upload a previous attempt left unfinished
+   * (`SubmitSealedError.uploadSession`). Its item continues from the chunks
+   * the gateway already holds. An `itemId` that is not in the prepared set is
+   * refused, like a receipt for a foreign item. A session the gateway no
+   * longer has (unknown, failed or expired) is not an error: the item is
+   * simply uploaded afresh. A session that turns out to have been opened for
+   * other bytes is an error, and nothing is sent to it.
+   */
+  readonly uploadSession?: SealedUploadSession | undefined;
+  /**
+   * Called with the receipt of each item this call uploads, as soon as that
+   * upload is final and before the next upload or the publish begins, in item
+   * order. Not called for the receipts passed in as `uploaded`.
+   *
+   * This is where a caller stores paid work as it happens: the submit waits
+   * for a returned promise, so a receipt can be made durable before anything
+   * else is spent, and a process that dies afterwards has lost nothing. If the
+   * callback throws or rejects, nothing more is uploaded and nothing is
+   * published; the submit rejects with a `SubmitSealedError` whose `uploads`
+   * include that receipt and whose `cause` is what the callback raised.
+   */
+  readonly onUploaded?: (receipt: UploadReceipt) => void | Promise<void>;
+  /**
+   * Called when a ciphertext large enough to travel in chunks has its upload
+   * session on the gateway, before the first chunk is sent. A returned promise
+   * is awaited.
+   *
+   * This is where a caller stores the session, so that a process killed in the
+   * middle of a long upload can continue it: pass it back as `uploadSession`.
+   * It has served its purpose once `onUploaded` reports the same `itemId`. Not
+   * called for a ciphertext sent in one request, nor for the session passed in
+   * as `uploadSession`. If the callback throws or rejects, nothing more is sent
+   * and the submit rejects with a `SubmitSealedError` that names the session.
+   */
+  readonly onUploadSession?: (session: SealedUploadSession) => void | Promise<void>;
+}
+
+/** Input to `submitSealed`. */
+export interface SubmitSealedInput extends SealedSubmitOptions {
+  /** The prepared seal to submit. */
+  readonly prepared: PreparedSeal;
 }
 
 /**
@@ -300,9 +477,11 @@ export interface SubmitSealedInput {
  * `submitSealed` in one call).
  *
  * The helper quotes internally from the exact-width record-size estimate;
- * there is no caller-supplied quote id. Flows that must survive a crash
- * (persist the prepared artifact, resume uploads from receipts) use the
- * two-phase surface instead.
+ * there is no caller-supplied quote id. A failure still hands back the
+ * prepared seal and whatever was uploaded (`SubmitSealedError`), and the
+ * retry is this same input with that error as `retry`. Flows that must
+ * survive a crash of the process itself persist the prepared artifact first
+ * and use the two-phase surface.
  */
 export interface PublishSealedInput {
   /**
@@ -338,17 +517,21 @@ export interface PublishSealedInput {
   /** The 64-hex transaction hash of the record this one supersedes. */
   readonly supersedes?: string;
   /**
-   * Optional idempotency key for the publish call. Ciphertext uploads use
-   * their own deterministic per-item keys.
-   */
-  readonly idempotencyKey?: string;
-  /**
    * The intended chunk size in bytes for the ciphertext uploads. A
-   * ciphertext over the resumable threshold uploads in resumable chunks; one
-   * at or under it rides the single-shot path unchanged. The server's
-   * `max_chunk_bytes` always clamps this down when it is tighter.
+   * ciphertext over the chunking threshold uploads in chunks; one at or under
+   * it goes up in a single request. The server's `max_chunk_bytes` always
+   * clamps this down when it is tighter.
    */
   readonly chunkBytes?: number;
+  /**
+   * The error an earlier call with this same input rejected with. The call
+   * then goes on from where that one stopped instead of starting over: it
+   * does not seal again, skips the uploads that finished, continues the one
+   * that was cut short, and publishes the record as it was assembled if it
+   * got that far. Everything else in the input must be what it was, which is
+   * why the retry is written as `{ ...input, retry: error }`.
+   */
+  readonly retry?: SubmitSealedError;
 }
 
 // =============================================================================
@@ -360,8 +543,8 @@ export interface PublishSealedInput {
  * bare URI.
  *
  * Plainly constructible: a caller persists the fields (e.g. as JSON of its
- * own shape) and rebuilds the receipt on retry. `submitSealed` validates
- * every field against the prepared material before honouring it.
+ * own shape) and rebuilds the receipt on retry. The submit validates every
+ * field against the prepared material before honouring it.
  */
 export interface UploadReceipt {
   /** The prepared item this receipt covers (`PreparedSealItem.itemId`). */
@@ -372,9 +555,15 @@ export interface UploadReceipt {
   readonly ciphertextSha256: Uint8Array;
   /** The uploaded byte count. */
   readonly bytes: number;
+  /**
+   * What the gateway charged for storing the ciphertext, in USD micro-cents,
+   * when it said. A retry counts it against the price cap; without it the
+   * storage part of the retry's quote stands in.
+   */
+  readonly chargedUsdMicros?: number;
 }
 
-/** The result of a successful `submitSealed` / `publishSealed`. */
+/** The result of a successful sealed submit or publish. */
 export interface SealedSubmission {
   /** The gateway's publish response. */
   readonly response: PublishResponse;
@@ -385,10 +574,7 @@ export interface SealedSubmission {
   readonly recordBytes: Uint8Array;
   /** The storage URI of each item's ciphertext, in item order. */
   readonly uris: ReadonlyArray<string>;
-  /**
-   * The upload receipts, in item order. Persist them: a retry after a later
-   * failure resumes from them via `SubmitSealedInput.uploaded`.
-   */
+  /** The upload receipts, in item order. */
   readonly uploads: ReadonlyArray<UploadReceipt>;
   /** The price lock the publish consumed. */
   readonly quote: QuoteResponse;
@@ -510,36 +696,12 @@ export class PreparedSeal {
   get preparedSha256(): string {
     return sealDataOf(this).preparedSha256;
   }
-
-  /**
-   * The deterministic idempotency key for the item's ciphertext upload:
-   * `"seal1-" + prepared_sha256[..32] + "-" + itemIndex`.
-   *
-   * Deriving the key from the artifact (not from randomness at upload time)
-   * closes the crash-before-persist window: a retry of the same prepared
-   * item always presents the same key, so the gateway's idempotency layer
-   * replays the original upload instead of charging for a second one.
-   *
-   * Throws a `RangeError` when `itemIndex` is out of range for `items`.
-   */
-  uploadIdempotencyKey(itemIndex: number): string {
-    const data = sealDataOf(this);
-    if (!Number.isInteger(itemIndex) || itemIndex < 0 || itemIndex >= data.itemsData.length) {
-      throw new RangeError(
-        `itemIndex ${itemIndex} out of range for ${data.itemsData.length} prepared item(s)`,
-      );
-    }
-    const fingerprint = data.preparedSha256.slice(0, UPLOAD_KEY_FINGERPRINT_CHARS);
-    return `${SEAL_UPLOAD_KEY_PREFIX}${fingerprint}-${itemIndex}`;
-  }
 }
 
 function sealDataOf(prepared: PreparedSeal): PreparedSealData {
   const data = SEAL_DATA.get(prepared);
   if (data === undefined) {
-    throw new TypeError(
-      'PreparedSeal must come from sealPrepare(), sealPrepareWithRng(), or preparedSealFromJson()',
-    );
+    throw new TypeError('PreparedSeal must come from sealPrepare() or preparedSealFromJson()');
   }
   return data;
 }
@@ -622,6 +784,30 @@ interface PreparedSealDocument {
   prepared_sha256?: string;
 }
 
+interface PreparedPassphraseEnvelopeDocument {
+  scheme: number;
+  aead: string;
+  nonce: string;
+  passphrase: {
+    alg: string;
+    params: { m: number; t: number; p: number };
+    salt: string;
+  };
+}
+
+interface PreparedPassphraseItemDocument {
+  item_id: string;
+  ciphertext: string;
+  hashes: Record<string, string>;
+  envelope: PreparedPassphraseEnvelopeDocument;
+}
+
+interface PreparedPassphraseSealDocument {
+  version: string;
+  items: PreparedPassphraseItemDocument[];
+  prepared_sha256?: string;
+}
+
 const utf8Encoder = new TextEncoder();
 
 /** Bytewise UTF-8 order — the sort the canonical form pins for object keys. */
@@ -656,7 +842,7 @@ function canonicalJson(value: unknown): string {
  * Lowercase-hex SHA-256 of the canonical form without the fingerprint
  * member. The caller must pass a document whose `prepared_sha256` is absent.
  */
-function fingerprintOf(document: PreparedSealDocument): string {
+function fingerprintOf(document: PreparedSealDocument | PreparedPassphraseSealDocument): string {
   return bytesToHex(sha256(utf8Encoder.encode(canonicalJson(document))));
 }
 
@@ -764,6 +950,106 @@ function requireArray(record: Record<string, unknown>, key: string, context: str
   return value;
 }
 
+function requireInteger(record: Record<string, unknown>, key: string, context: string): number {
+  const value = record[key];
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw parseError(`${context}.${key} must be a non-negative integer`);
+  }
+  return value;
+}
+
+/** An item's `hashes` member: an object whose every value is a string. */
+function requireHashes(item: Record<string, unknown>, context: string): Record<string, string> {
+  const rawHashes = item['hashes'];
+  if (rawHashes === null || typeof rawHashes !== 'object' || Array.isArray(rawHashes)) {
+    throw parseError(`${context}.hashes must be a JSON object`);
+  }
+  const hashes: Record<string, string> = {};
+  for (const [alg, digest] of Object.entries(rawHashes as Record<string, unknown>)) {
+    if (typeof digest !== 'string') {
+      throw parseError(`${context}.hashes[${JSON.stringify(alg)}] must be a string`);
+    }
+    hashes[alg] = digest;
+  }
+  return hashes;
+}
+
+/** Parse the text of a document; anything that is not JSON is a `PARSE` failure. */
+function parseDocumentText(json: string): unknown {
+  try {
+    return JSON.parse(json) as unknown;
+  } catch (error) {
+    throw parseError(error instanceof Error ? error.message : 'invalid JSON');
+  }
+}
+
+/**
+ * Take the stored fingerprint off a walked document and check it against the
+ * fingerprint of what remains. Returns the verified value.
+ */
+function verifyFingerprint(
+  document: PreparedSealDocument | PreparedPassphraseSealDocument,
+): string {
+  const stored = document.prepared_sha256;
+  if (stored === undefined) {
+    throw invalidError('prepared_sha256 is required');
+  }
+  if (!isLowercaseHex(stored, 64)) {
+    throw invalidError('prepared_sha256 must be 64 lowercase-hex characters');
+  }
+  delete document.prepared_sha256;
+  const computed = fingerprintOf(document);
+  if (computed !== stored) {
+    throw new PreparedSealJsonError(
+      'FINGERPRINT_MISMATCH',
+      `stored ${stored} != computed ${computed}`,
+      { stored, computed },
+    );
+  }
+  return stored;
+}
+
+/**
+ * Decode the members every prepared item has, whatever seals it: the
+ * ciphertext, the `item_id` that must be its SHA-256, and the hash map.
+ */
+function decodeItemCommon(
+  item: {
+    readonly item_id: string;
+    readonly ciphertext: string;
+    readonly hashes: Record<string, string>;
+  },
+  invalid: (detail: string) => PreparedSealJsonError,
+): { readonly ciphertext: Uint8Array; readonly hashes: Map<string, Uint8Array> } {
+  const ciphertext = base64urlDecode(item.ciphertext);
+  if (ciphertext === undefined) {
+    throw invalid('ciphertext is not unpadded base64url');
+  }
+  if (!isLowercaseHex(item.item_id, 64)) {
+    throw invalid('item_id must be 64 lowercase-hex characters');
+  }
+  if (item.item_id !== bytesToHex(sha256(ciphertext))) {
+    throw invalid('item_id is not the SHA-256 of the ciphertext');
+  }
+
+  const hashEntries = Object.entries(item.hashes);
+  if (hashEntries.length === 0) {
+    throw invalid('hashes must be non-empty');
+  }
+  const hashes = new Map<string, Uint8Array>();
+  for (const [alg, digest] of hashEntries.sort(([a], [b]) => compareUtf8(a, b))) {
+    const bytes = base64urlDecode(digest);
+    if (bytes === undefined) {
+      throw invalid(`hashes[${JSON.stringify(alg)}] is not unpadded base64url`);
+    }
+    if (bytes.length !== DIGEST_LENGTH) {
+      throw invalid(`hashes[${JSON.stringify(alg)}] must be ${DIGEST_LENGTH} bytes`);
+    }
+    hashes.set(alg, bytes);
+  }
+  return { ciphertext, hashes };
+}
+
 /** Walk the raw parse into the typed document, rejecting unknown members. */
 function walkDocument(raw: unknown): PreparedSealDocument {
   const top = asStrictObject(raw, 'document', ['version', 'kem', 'items', 'prepared_sha256']);
@@ -780,18 +1066,7 @@ function walkDocument(raw: unknown): PreparedSealDocument {
     const item = asStrictObject(rawItem, context, ['item_id', 'ciphertext', 'hashes', 'envelope']);
     const itemId = requireString(item, 'item_id', context);
     const ciphertext = requireString(item, 'ciphertext', context);
-
-    const rawHashes = item['hashes'];
-    if (rawHashes === null || typeof rawHashes !== 'object' || Array.isArray(rawHashes)) {
-      throw parseError(`${context}.hashes must be a JSON object`);
-    }
-    const hashes: Record<string, string> = {};
-    for (const [alg, digest] of Object.entries(rawHashes as Record<string, unknown>)) {
-      if (typeof digest !== 'string') {
-        throw parseError(`${context}.hashes[${JSON.stringify(alg)}] must be a string`);
-      }
-      hashes[alg] = digest;
-    }
+    const hashes = requireHashes(item, context);
 
     const rawEnvelope = asStrictObject(item['envelope'], `${context}.envelope`, [
       'scheme',
@@ -801,10 +1076,7 @@ function walkDocument(raw: unknown): PreparedSealDocument {
       'slots',
       'slots_mac',
     ]);
-    const scheme = rawEnvelope['scheme'];
-    if (typeof scheme !== 'number' || !Number.isInteger(scheme) || scheme < 0) {
-      throw parseError(`${context}.envelope.scheme must be a non-negative integer`);
-    }
+    const scheme = requireInteger(rawEnvelope, 'scheme', `${context}.envelope`);
     const slots = requireArray(rawEnvelope, 'slots', `${context}.envelope`).map(
       (rawSlot, slotIndex) => {
         const slotContext = `${context}.envelope.slots[${slotIndex}]`;
@@ -838,33 +1110,7 @@ function walkDocument(raw: unknown): PreparedSealDocument {
 function decodeItem(index: number, item: PreparedItemDocument, kem: SealedKem): PreparedItemData {
   const invalid = (detail: string): PreparedSealJsonError =>
     invalidError(`items[${index}]: ${detail}`);
-
-  const ciphertext = base64urlDecode(item.ciphertext);
-  if (ciphertext === undefined) {
-    throw invalid('ciphertext is not unpadded base64url');
-  }
-  if (!isLowercaseHex(item.item_id, 64)) {
-    throw invalid('item_id must be 64 lowercase-hex characters');
-  }
-  if (item.item_id !== bytesToHex(sha256(ciphertext))) {
-    throw invalid('item_id is not the SHA-256 of the ciphertext');
-  }
-
-  const hashEntries = Object.entries(item.hashes);
-  if (hashEntries.length === 0) {
-    throw invalid('hashes must be non-empty');
-  }
-  const hashes = new Map<string, Uint8Array>();
-  for (const [alg, digest] of hashEntries.sort(([a], [b]) => compareUtf8(a, b))) {
-    const bytes = base64urlDecode(digest);
-    if (bytes === undefined) {
-      throw invalid(`hashes[${JSON.stringify(alg)}] is not unpadded base64url`);
-    }
-    if (bytes.length !== DIGEST_LENGTH) {
-      throw invalid(`hashes[${JSON.stringify(alg)}] must be ${DIGEST_LENGTH} bytes`);
-    }
-    hashes.set(alg, bytes);
-  }
+  const { ciphertext, hashes } = decodeItemCommon(item, invalid);
 
   const envelope = item.envelope;
   if (envelope.scheme !== 1) {
@@ -886,6 +1132,9 @@ function decodeItem(index: number, item: PreparedItemDocument, kem: SealedKem): 
   }
   if (envelope.slots.length === 0) {
     throw invalid('envelope.slots must be non-empty');
+  }
+  if (envelope.slots.length > MAX_SLOTS) {
+    throw invalid(`envelope.slots must hold at most ${MAX_SLOTS} slots`);
   }
 
   const wrapOf = (slot: PreparedSlotDocument, slotIndex: number): Uint8Array => {
@@ -943,6 +1192,12 @@ function decodeItem(index: number, item: PreparedItemDocument, kem: SealedKem): 
     };
   }
 
+  // Sealing keeps to this bound and every recipient refuses an envelope above
+  // it, so such an item must not get as far as paying for storage.
+  if (sealedEnvelopeEncodedLength(sealed) > MAX_DECODED_ENVELOPE_BYTES) {
+    throw invalid(`envelope must be at most ${MAX_DECODED_ENVELOPE_BYTES} bytes of canonical CBOR`);
+  }
+
   return { itemId: item.item_id, ciphertext, hashes, envelope: sealed };
 }
 
@@ -958,13 +1213,7 @@ function decodeItem(index: number, item: PreparedItemDocument, kem: SealedKem): 
  * a structural violation, or a fingerprint mismatch.
  */
 export function preparedSealFromJson(json: string): PreparedSeal {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(json);
-  } catch (error) {
-    throw parseError(error instanceof Error ? error.message : 'invalid JSON');
-  }
-  const document = walkDocument(raw);
+  const document = walkDocument(parseDocumentText(json));
 
   if (document.version !== PREPARED_SEAL_JSON_VERSION) {
     throw new PreparedSealJsonError(
@@ -972,22 +1221,7 @@ export function preparedSealFromJson(json: string): PreparedSeal {
       `${JSON.stringify(document.version)} (expected ${JSON.stringify(PREPARED_SEAL_JSON_VERSION)})`,
     );
   }
-  const stored = document.prepared_sha256;
-  if (stored === undefined) {
-    throw invalidError('prepared_sha256 is required');
-  }
-  if (!isLowercaseHex(stored, 64)) {
-    throw invalidError('prepared_sha256 must be 64 lowercase-hex characters');
-  }
-  delete document.prepared_sha256;
-  const computed = fingerprintOf(document);
-  if (computed !== stored) {
-    throw new PreparedSealJsonError(
-      'FINGERPRINT_MISMATCH',
-      `stored ${stored} != computed ${computed}`,
-      { stored, computed },
-    );
-  }
+  const stored = verifyFingerprint(document);
 
   if (document.kem !== 'x25519' && document.kem !== 'mlkem768x25519') {
     throw invalidError(`unknown kem ${JSON.stringify(document.kem)}`);
@@ -1119,9 +1353,8 @@ function prepare(input: SealPrepareInput, rng: DeterministicRng | undefined): Pr
     const plaintext = toBytes(item.content);
     // The item's hash claim is an input to the wrap: every digest is bound
     // into the slot-set MAC, so the envelope commits to exactly the `hashes`
-    // map this record will carry. A single algorithm produces the same
-    // one-entry map (and identical bytes) as before co-hashing; canonical CBOR
-    // sorts the map, so the ciphertext is independent of the algorithm order.
+    // map this record will carry. Canonical CBOR sorts the map, so the
+    // ciphertext is independent of the algorithm order.
     const hashes: Record<string, Uint8Array> = {};
     const hashesMap = new Map<string, Uint8Array>();
     for (const alg of hashAlgs) {
@@ -1159,15 +1392,14 @@ function prepare(input: SealPrepareInput, rng: DeterministicRng | undefined): Pr
         const order = shuffledOrder(input.recipients.length, rng);
         const orderedRecipients = order.map((index) => input.recipients[index]!);
         const orderedSecrets = order.map((index) => secrets[index]!);
-        sealed = eciesSealedPoeWrap({
+        sealed = eciesSealedPoeWrapDeterministic({
           plaintext,
           hashes,
           recipientPublicKeys: orderedRecipients,
           kem,
           cek,
           nonce,
-          ...(kem === 'x25519' ? { ephemeralSecrets: orderedSecrets } : { eseeds: orderedSecrets }),
-          skipShuffle: true,
+          ephemeralSecrets: orderedSecrets,
         });
       }
     } catch (error) {
@@ -1337,16 +1569,47 @@ function preparedQuoteInput(
     supersedes,
   };
   let recipientCount = 0;
-  let fileBytesTotal = 0;
-  for (const item of data.itemsData) {
-    recipientCount += item.envelope.slots.length;
-    fileBytesTotal += item.ciphertext.length;
-  }
+  for (const item of data.itemsData) recipientCount += item.envelope.slots.length;
   return {
     recordBytes: estimateRecordBytes(shape),
     recipientCount,
-    fileBytesTotal,
+    fileSizes: data.itemsData.map((item) => item.ciphertext.length),
   };
+}
+
+/**
+ * What the submit path needs to know about a prepared seal, whichever way it
+ * was sealed: the ciphertexts to store, how the publish is priced, and how the
+ * record is assembled once every ciphertext has a storage URI.
+ */
+interface SubmitTarget {
+  readonly prepared: PreparedSeal | PreparedPassphraseSeal;
+  readonly items: ReadonlyArray<{ readonly itemId: string; readonly ciphertext: Uint8Array }>;
+  quoteInput(signed: boolean, supersedes: string | undefined): QuoteInput;
+  encode(
+    uris: ReadonlyArray<string>,
+    supersedes: string | undefined,
+    signer: Signer | undefined,
+  ): Promise<Uint8Array>;
+}
+
+function recipientTarget(prepared: PreparedSeal): SubmitTarget {
+  const data = sealDataOf(prepared);
+  return {
+    prepared,
+    items: data.itemsData,
+    quoteInput: (signed, supersedes) => preparedQuoteInput(data, signed, supersedes !== undefined),
+    encode: (uris, supersedes, signer) => encodeSealedRecord(prepared, uris, supersedes, signer),
+  };
+}
+
+async function quoteTarget(
+  transport: GatewayTransport,
+  target: SubmitTarget,
+  input: { readonly signer?: Signer; readonly supersedes?: string },
+): Promise<QuoteResponse> {
+  if (input.signer !== undefined) assertSigner(input.signer);
+  return requestQuote(transport, target.quoteInput(input.signer !== undefined, input.supersedes));
 }
 
 /**
@@ -1355,20 +1618,14 @@ function preparedQuoteInput(
  * to `submitSealed` via `SubmitSealedInput.quote`.
  */
 export async function quotePreparedSeal(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: QuotePreparedSealInput,
 ): Promise<QuoteResponse> {
-  if (input.signer !== undefined) assertSigner(input.signer);
-  const quoteInput = preparedQuoteInput(
-    sealDataOf(input.prepared),
-    input.signer !== undefined,
-    input.supersedes !== undefined,
-  );
-  return postQuote(config, quoteInput);
+  return quoteTarget(transport, recipientTarget(input.prepared), input);
 }
 
 // =============================================================================
-// Phase 2 — submitSealed
+// Phase 2 — the submit path shared by both kinds of seal
 // =============================================================================
 
 /**
@@ -1381,7 +1638,7 @@ export async function quotePreparedSeal(
  * exact), or a duplicate receipt is rejected outright rather than skipped.
  */
 function validateReceipts(
-  itemsData: ReadonlyArray<{ readonly itemId: string; readonly ciphertext: Uint8Array }>,
+  itemsData: SubmitTarget['items'],
   uploaded: ReadonlyArray<UploadReceipt>,
 ): Map<number, UploadReceipt> {
   const byIndex = new Map<number, UploadReceipt>();
@@ -1418,11 +1675,18 @@ function validateReceipts(
     if (byIndex.has(index)) {
       throw new InvalidUploadReceiptError(`duplicate receipt for ${receipt.itemId}`);
     }
+    const charged = receipt.chargedUsdMicros;
+    if (charged !== undefined && !isCharge(charged)) {
+      throw new InvalidUploadReceiptError(
+        `receipt for ${receipt.itemId} carries a charge that is not a whole number of micro-USD`,
+      );
+    }
     byIndex.set(index, {
       itemId: receipt.itemId,
       uri: receipt.uri,
       ciphertextSha256: cloneBytes(digest),
       bytes: receipt.bytes,
+      ...(charged !== undefined ? { chargedUsdMicros: charged } : {}),
     });
   }
   return byIndex;
@@ -1434,106 +1698,281 @@ function receiptsInIndexOrder(byIndex: Map<number, UploadReceipt>): UploadReceip
 }
 
 /**
- * Submit a prepared seal: quote → price-cap check → per-item ciphertext
- * upload (skipping items covered by validated receipts) → quote refresh if
- * an upload outlived the price lock → encode (optionally sign) → publish.
- *
- * Uploads carry the deterministic per-item idempotency key
- * (`PreparedSeal.uploadIdempotencyKey`), so a crash-and-retry of the same
- * prepared item can never pay for its storage twice.
- *
- * Rejects with `SubmitSealedError`; when the failure happened after any
- * upload completed, `SubmitSealedError.uploads` carries the finished
- * receipts — persist them and resume via `SubmitSealedInput.uploaded`.
+ * Find the item an unfinished upload session belongs to. A session for an
+ * item the prepared seal does not contain is refused for the same reason a
+ * foreign receipt is: continuing it would store bytes this record never
+ * references.
  */
-export async function submitSealed(
-  config: ResolvedPublishConfig,
-  input: SubmitSealedInput,
-): Promise<SealedSubmission> {
-  const data = sealDataOf(input.prepared);
+function locateUploadSession(
+  itemsData: SubmitTarget['items'],
+  session: SealedUploadSession | undefined,
+): { readonly index: number; readonly sessionId: string } | undefined {
+  if (session === undefined) return undefined;
+  const index = itemsData.findIndex((item) => item.itemId === session.itemId);
+  if (index < 0) {
+    throw new InvalidUploadReceiptError(
+      `upload session names item_id ${session.itemId}, which does not belong to the prepared seal`,
+    );
+  }
+  if (typeof session.sessionId !== 'string' || session.sessionId === '') {
+    throw new InvalidUploadReceiptError(
+      `upload session for ${session.itemId} carries no session id`,
+    );
+  }
+  return { index, sessionId: session.sessionId };
+}
 
-  // Everything that can be validated without the network fails before the
-  // quote is spent: the signer shape, the supersedes format, the price cap's
-  // own format, the receipts.
-  let maxUsdMicros: bigint | undefined;
-  let resumed: Map<number, UploadReceipt>;
+/**
+ * The most the submit may spend. An explicit `maxUsdMicros` decides; without
+ * one, a quote the caller passed in is the price it was shown, so that amount
+ * is the cap. The quote is read either way, so one whose amount is not a price
+ * fails the submit before any request is made.
+ */
+function resolvePriceCap(options: SealedSubmitOptions): bigint | undefined {
+  const explicit = normalizeMaxUsdMicros(options.maxUsdMicros);
+  const shown = options.quote === undefined ? undefined : quotedUsdMicros(options.quote);
+  return explicit ?? shown;
+}
+
+/**
+ * The session a failed upload left on the gateway for this item, if it left
+ * one that belongs to it. A source mismatch means the session passed in was
+ * created for another file, so it is not handed back as something to continue.
+ */
+function unfinishedSession(itemId: string, error: unknown): SealedUploadSession | undefined {
+  if (error instanceof ResumableUploadError && error.code === 'SOURCE_MISMATCH') return undefined;
+  const sessionId = sessionLeftBy(error);
+  return sessionId === undefined ? undefined : { itemId, sessionId };
+}
+
+/**
+ * Submit a prepared seal: quote → per item a price-cap check and the upload
+ * of its ciphertext (skipping items covered by validated receipts, continuing
+ * an unfinished session, handing each new receipt to `onUploaded`) → quote
+ * refresh if an upload outlived the price lock → price-cap check against
+ * what was charged → encode (optionally sign), or take the record bytes the
+ * caller passed → publish.
+ *
+ * Every failure is a `SubmitSealedError` holding the prepared seal and the
+ * work done so far, so nothing already paid for is lost with the error.
+ */
+async function submitPrepared(
+  transport: GatewayTransport,
+  target: SubmitTarget,
+  options: SealedSubmitOptions,
+): Promise<SealedSubmission> {
+  // The session the caller passed in, for as long as it is still the way to
+  // finish its item: until that item is stored, or the gateway says the
+  // session is gone. Every failure before that hands it back, also one that
+  // happens long before the first upload.
+  let passedSession: SealedUploadSession | undefined;
+  // Copied once: what is priced, published and handed back stays the same
+  // whatever the caller does with its array while the call runs.
+  const givenRecord =
+    options.recordBytes !== undefined ? cloneBytes(options.recordBytes) : undefined;
+  const failed = (
+    cause: unknown,
+    progress: {
+      readonly uploads: ReadonlyArray<UploadReceipt>;
+      readonly uploadSession?: SealedUploadSession | undefined;
+      readonly recordBytes?: Uint8Array | undefined;
+    },
+  ): SubmitSealedError =>
+    new SubmitSealedError({
+      prepared: target.prepared,
+      uploads: progress.uploads,
+      uploadSession: passedSession ?? progress.uploadSession,
+      recordBytes: progress.recordBytes ?? givenRecord,
+      cause,
+    });
+
+  // Everything that can be checked without the network fails before a quote
+  // is requested: the session and the receipts first, so that a fault in the
+  // rest still hands them back, then the signer shape, the supersedes format
+  // and the price cap.
+  let priceCap: bigint | undefined;
+  let resumed = new Map<number, UploadReceipt>();
+  let session: { readonly index: number; readonly sessionId: string } | undefined;
   try {
-    if (input.signer !== undefined) assertSigner(input.signer);
-    if (input.supersedes !== undefined) parseSupersedesHex(input.supersedes);
-    maxUsdMicros = normalizeMaxUsdMicros(input.maxUsdMicros);
-    resumed = validateReceipts(data.itemsData, input.uploaded ?? []);
+    session = locateUploadSession(target.items, options.uploadSession);
+    if (session !== undefined) {
+      passedSession = {
+        itemId: target.items[session.index]!.itemId,
+        sessionId: session.sessionId,
+      };
+    }
+    resumed = validateReceipts(target.items, options.uploaded ?? []);
+    // An item that has its receipt is stored: its session has nothing left to do.
+    if (session !== undefined && resumed.has(session.index)) passedSession = undefined;
+    if (options.signer !== undefined) assertSigner(options.signer);
+    if (options.supersedes !== undefined) parseSupersedesHex(options.supersedes);
+    priceCap = resolvePriceCap(options);
+    if (givenRecord !== undefined && resumed.size < target.items.length) {
+      throw new InvalidUploadReceiptError(
+        'record bytes are published as they are, which takes a receipt for every item',
+      );
+    }
   } catch (error) {
-    throw new SubmitSealedError([], error);
+    throw failed(error, { uploads: receiptsInIndexOrder(resumed) });
   }
 
-  const quoteInput = preparedQuoteInput(
-    data,
-    input.signer !== undefined,
-    input.supersedes !== undefined,
-  );
+  // Record bytes that already exist are priced by their own length.
+  const quoteInput: QuoteInput =
+    givenRecord === undefined
+      ? target.quoteInput(options.signer !== undefined, options.supersedes)
+      : { ...target.quoteInput(false, undefined), recordBytes: givenRecord.length };
 
   // A caller-passed preview is consumed only while it is still comfortably
   // inside its TTL; anything else re-quotes so the publish never races the
-  // gateway's expiry check.
+  // gateway's expiry check. The cap applies to whichever quote is used: before
+  // each upload, together with what the uploads so far were charged, and once
+  // more before the publish.
   let quote: QuoteResponse;
   try {
     quote =
-      input.quote !== undefined && quoteIsFresh(input.quote)
-        ? input.quote
-        : await postQuote(config, quoteInput);
-    enforceMaxUsdMicros(maxUsdMicros, quote);
+      options.quote !== undefined && quoteIsFresh(options.quote)
+        ? options.quote
+        : await requestQuote(transport, quoteInput);
   } catch (error) {
-    throw new SubmitSealedError(receiptsInIndexOrder(resumed), error);
+    throw failed(error, { uploads: receiptsInIndexOrder(resumed) });
   }
 
   const uploads: UploadReceipt[] = [];
-  for (let index = 0; index < data.itemsData.length; index++) {
-    const item = data.itemsData[index]!;
-    const receipt = resumed.get(index);
-    if (receipt !== undefined) {
+  for (let index = 0; index < target.items.length; index++) {
+    const item = target.items[index]!;
+    const earlier = resumed.get(index);
+    if (earlier !== undefined) {
       resumed.delete(index);
-      uploads.push(receipt);
+      uploads.push(earlier);
       continue;
     }
-    const key = input.prepared.uploadIdempotencyKey(index);
+    // What the uploads before this one were charged may leave no room for the
+    // files still to come and the publish. Nothing further is stored for one
+    // that cannot happen.
     try {
-      const uri = await uploadBlob(config, item.ciphertext, key, input.chunkBytes);
-      uploads.push({
-        itemId: item.itemId,
-        uri,
-        ciphertextSha256: cloneBytes(sha256(item.ciphertext)),
-        bytes: item.ciphertext.length,
-      });
+      const files = target.items.map(({ ciphertext }, at) => ({
+        bytes: ciphertext.length,
+        chargedUsdMicros: (uploads[at] ?? resumed.get(at))?.chargedUsdMicros,
+      }));
+      enforceMaxUsdMicros(priceCap, { quote, files });
     } catch (error) {
-      // Receipts for later items were validated but not yet folded into the
-      // ordered list; return every completed upload.
       uploads.push(...receiptsInIndexOrder(resumed));
-      throw new SubmitSealedError(uploads, error);
+      throw failed(error, { uploads });
+    }
+    const continued = session?.index === index ? session.sessionId : undefined;
+    let stored: UploadResumableResult;
+    try {
+      stored = await uploadResumable(
+        transport,
+        {
+          source: item.ciphertext,
+          // An item's id is the digest of its ciphertext, so a session that
+          // was created for other bytes is refused before it is touched.
+          expectedSha256: item.itemId,
+          ...(options.chunkBytes !== undefined ? { chunkBytes: options.chunkBytes } : {}),
+          ...(continued !== undefined ? { sessionId: continued } : {}),
+          onSessionCreated: (sessionId) =>
+            options.onUploadSession?.({ itemId: item.itemId, sessionId }),
+        },
+        // The goal is the stored ciphertext, not that particular session.
+        'restart',
+      );
+    } catch (error) {
+      // What became of the passed-in session is now what its upload says.
+      if (continued !== undefined) passedSession = undefined;
+      // Receipts for later items were validated but not yet folded into the
+      // ordered list; hand back every completed upload.
+      uploads.push(...receiptsInIndexOrder(resumed));
+      throw failed(error, { uploads, uploadSession: unfinishedSession(item.itemId, error) });
+    }
+    if (continued !== undefined) passedSession = undefined;
+    const receipt: UploadReceipt = {
+      itemId: item.itemId,
+      uri: stored.uri,
+      ciphertextSha256: cloneBytes(sha256(item.ciphertext)),
+      bytes: item.ciphertext.length,
+      ...(stored.chargedUsdMicros !== undefined
+        ? { chargedUsdMicros: stored.chargedUsdMicros }
+        : {}),
+    };
+    uploads.push(receipt);
+    try {
+      // Awaited before anything else is spent, so the caller can make the
+      // receipt durable first.
+      await options.onUploaded?.(receipt);
+    } catch (error) {
+      // The upload itself is done and paid for: its receipt goes back with the
+      // rest, and the caller's failure is the reason nothing further happens.
+      uploads.push(...receiptsInIndexOrder(resumed));
+      throw failed(error, { uploads });
     }
   }
 
+  let recordBytes: Uint8Array | undefined;
   try {
     // A large upload can outlive the price lock; publish only against a live
-    // one, re-enforcing the cap against the refreshed price.
-    quote = await refreshQuoteIfStale(config, quote, quoteInput, maxUsdMicros);
+    // one, and only when storage plus the publish stay under the cap.
+    quote = await quoteToPublishWith(transport, {
+      uploadedUnder: quote,
+      input: quoteInput,
+      maxUsdMicros: priceCap,
+      charges: uploads.map((receipt) => receipt.chargedUsdMicros),
+    });
 
     const uris = uploads.map((receipt) => receipt.uri);
-    const recordBytes = await encodeSealedRecord(
-      input.prepared,
-      uris,
-      input.supersedes,
-      input.signer,
-    );
-    const response = await postPublish(
-      config,
-      bytesToHex(recordBytes),
-      quote.quote_id,
-      input.idempotencyKey,
-    );
+    // Bytes that were assembled before are published as they are. Assembling
+    // them again could give other bytes (a signer need not sign the same way
+    // twice), and with them a second record.
+    recordBytes = givenRecord ?? (await target.encode(uris, options.supersedes, options.signer));
+    const response = await submitRecord(transport, {
+      record: recordBytes,
+      quoteId: quote.quote_id,
+    });
     return { response, recordBytes, uris, uploads, quote };
   } catch (error) {
-    throw new SubmitSealedError(uploads, error);
+    throw failed(error, { uploads, recordBytes });
   }
+}
+
+/**
+ * What a one-shot call takes over from the failed call it retries: nothing
+ * when it is the first try, or when the earlier one failed before it had
+ * sealed. A seal of the other kind cannot be this call's, and is refused with
+ * everything the error held still attached.
+ */
+function resumeFrom<P extends PreparedSeal | PreparedPassphraseSeal>(
+  retry: SubmitSealedError | undefined,
+  isOwn: (prepared: PreparedSeal | PreparedPassphraseSeal) => prepared is P,
+): { readonly prepared: P; readonly progress: SealedSubmitOptions } | undefined {
+  if (retry?.prepared === undefined) return undefined;
+  if (!isOwn(retry.prepared)) {
+    throw new SubmitSealedError({
+      prepared: retry.prepared,
+      uploads: retry.uploads,
+      uploadSession: retry.uploadSession,
+      recordBytes: retry.recordBytes,
+      cause: new TypeError('retry holds a prepared seal of the other kind'),
+    });
+  }
+  return {
+    prepared: retry.prepared,
+    progress: {
+      uploaded: retry.uploads,
+      ...(retry.uploadSession !== undefined ? { uploadSession: retry.uploadSession } : {}),
+      ...(retry.recordBytes !== undefined ? { recordBytes: retry.recordBytes } : {}),
+    },
+  };
+}
+
+/**
+ * Phase 2 of the recipient path: submit a `PreparedSeal`. Rejects with
+ * `SubmitSealedError`, whose fields are what the retry passes back in.
+ */
+export async function submitSealed(
+  transport: GatewayTransport,
+  input: SubmitSealedInput,
+): Promise<SealedSubmission> {
+  return submitPrepared(transport, recipientTarget(input.prepared), input);
 }
 
 // =============================================================================
@@ -1543,33 +1982,51 @@ export async function submitSealed(
 /**
  * One-shot sealed publish: `sealPrepare` followed by `submitSealed`.
  *
- * Convenient when nothing needs to survive a process crash; a flow that must
- * resume (CI jobs, large ciphertexts) runs the two phases itself and
- * persists the `PreparedSeal` and the `UploadReceipt`s.
+ * Rejects with `SubmitSealedError`. Because the prepared seal exists only
+ * inside this call, the error is where it comes back out, and the retry is
+ * the same call with the error added:
  *
- * Rejects with `SubmitSealedError`; see `submitSealed`.
+ * ```ts
+ * try {
+ *   await client.poe.publishSealed(input);
+ * } catch (error) {
+ *   if (!(error instanceof SubmitSealedError)) throw error;
+ *   await client.poe.publishSealed({ ...input, retry: error });
+ * }
+ * ```
+ *
+ * Calling it again without `retry` would seal anew and pay for the storage
+ * of a second ciphertext.
  */
 export async function publishSealed(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: PublishSealedInput,
 ): Promise<SealedSubmission> {
+  const earlier = resumeFrom(
+    input.retry,
+    (prepared): prepared is PreparedSeal => prepared instanceof PreparedSeal,
+  );
   let prepared: PreparedSeal;
-  try {
-    prepared = sealPrepare({
-      items: input.items,
-      recipients: input.recipients,
-      ...(input.kem !== undefined ? { kem: input.kem } : {}),
-      ...(input.hashAlgs !== undefined ? { hashAlgs: input.hashAlgs } : {}),
-    });
-  } catch (error) {
-    throw new SubmitSealedError([], error);
+  if (earlier !== undefined) {
+    prepared = earlier.prepared;
+  } else {
+    try {
+      prepared = sealPrepare({
+        items: input.items,
+        recipients: input.recipients,
+        ...(input.kem !== undefined ? { kem: input.kem } : {}),
+        ...(input.hashAlgs !== undefined ? { hashAlgs: input.hashAlgs } : {}),
+      });
+    } catch (error) {
+      throw new SubmitSealedError({ uploads: [], cause: error });
+    }
   }
-  return submitSealed(config, {
+  return submitSealed(transport, {
     prepared,
+    ...earlier?.progress,
     ...(input.signer !== undefined ? { signer: input.signer } : {}),
     ...(input.maxUsdMicros !== undefined ? { maxUsdMicros: input.maxUsdMicros } : {}),
     ...(input.supersedes !== undefined ? { supersedes: input.supersedes } : {}),
-    ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
     ...(input.chunkBytes !== undefined ? { chunkBytes: input.chunkBytes } : {}),
   });
 }
@@ -1583,18 +2040,18 @@ export async function publishSealed(
 // `passphrase` block (`{alg, salt, params}`) and no `slots` / `slots_mac` /
 // `kem`; the key commitment lives inside the ciphertext blob. The two-phase
 // shape mirrors the recipient path exactly — a pure offline
-// `passphraseSealPrepare`, a `quotePreparedPassphraseSeal` price preview, and
-// an online `submitPassphraseSealed` with resumable `UploadReceipt`s — so a
-// caller prepares and publishes a passphrase-sealed record the same way it does
-// a recipient-sealed one.
+// `passphraseSealPrepare`, a portable document, a `quotePreparedPassphraseSeal`
+// price preview, and an online `submitPassphraseSealed` — so a caller prepares
+// and publishes a passphrase-sealed record the same way it does a
+// recipient-sealed one.
 
-// The 16-byte Argon2id salt and 24-byte content nonce drawn per envelope, the
-// deterministic per-item upload-key prefix, and the domain tag the fingerprint
-// is computed over.
+// The 16-byte Argon2id salt and 24-byte content nonce drawn per envelope.
 const PASSPHRASE_SALT_BYTES = 16;
 const PASSPHRASE_NONCE_BYTES = 24;
-const PASSPHRASE_UPLOAD_KEY_PREFIX = 'pwseal1-';
-const PASSPHRASE_FINGERPRINT_DOMAIN = 'prepared_passphrase_seal_v1';
+// The smallest blob a passphrase seal can produce: the 32-byte key commitment
+// followed by the authentication tag of one (possibly empty) segment.
+const PASSPHRASE_COMMITMENT_BYTES = 32;
+const PASSPHRASE_MIN_CIPHERTEXT_BYTES = PASSPHRASE_COMMITMENT_BYTES + TAG_SIZE;
 
 /**
  * The Argon2id cost parameters a passphrase seal is built under. The default is
@@ -1612,7 +2069,7 @@ export const DEFAULT_PASSPHRASE_KDF_PARAMS: PassphraseKdfParams = { m: 65536, t:
 // Passphrase inputs
 // =============================================================================
 
-/** Input to `passphraseSealPrepare` / `passphraseSealPrepareWithRng`. */
+/** Input to `passphraseSealPrepare`. */
 export interface PassphraseSealPrepareInput {
   /**
    * The plaintext items to seal (1..=N). Every item is sealed under the same
@@ -1649,38 +2106,9 @@ export interface QuotePreparedPassphraseSealInput {
 }
 
 /** Input to `submitPassphraseSealed`. */
-export interface SubmitPassphraseSealedInput {
+export interface SubmitPassphraseSealedInput extends SealedSubmitOptions {
   /** The prepared passphrase seal to submit. */
   readonly prepared: PreparedPassphraseSeal;
-  /** The optional record-level signer. */
-  readonly signer?: Signer;
-  /**
-   * Refuse to publish when the quoted price exceeds this many USD micro-cents
-   * (1 USD = 1,000,000), given as a `bigint` or a decimal string. Enforced
-   * against the initial quote and again against any refreshed quote.
-   */
-  readonly maxUsdMicros?: bigint | string;
-  /**
-   * An optional prior price preview (from `quotePreparedPassphraseSeal`). A
-   * still-fresh preview is consumed as the price lock; a stale one is silently
-   * replaced by a fresh internal quote.
-   */
-  readonly quote?: QuoteResponse;
-  /** The 64-hex transaction hash of the record this one supersedes. */
-  readonly supersedes?: string;
-  /** Optional idempotency key for the publish call. */
-  readonly idempotencyKey?: string;
-  /**
-   * The intended chunk size in bytes for the ciphertext uploads. Omitted uses
-   * the resumable helper's default; the server's `max_chunk_bytes` always
-   * clamps it down when tighter.
-   */
-  readonly chunkBytes?: number;
-  /**
-   * Receipts from a previous attempt's completed uploads. Each is validated
-   * against the prepared material; a validated receipt's item skips the upload.
-   */
-  readonly uploaded?: ReadonlyArray<UploadReceipt>;
 }
 
 /**
@@ -1705,10 +2133,13 @@ export interface PublishPassphraseSealedInput {
   readonly maxUsdMicros?: bigint | string;
   /** The 64-hex transaction hash of the record this one supersedes. */
   readonly supersedes?: string;
-  /** Optional idempotency key for the publish call. */
-  readonly idempotencyKey?: string;
   /** The intended chunk size in bytes for the ciphertext uploads. */
   readonly chunkBytes?: number;
+  /**
+   * The error an earlier call with this same input rejected with; see
+   * `PublishSealedInput.retry`.
+   */
+  readonly retry?: SubmitSealedError;
 }
 
 // =============================================================================
@@ -1746,7 +2177,7 @@ export class PreparedPassphraseItem {
   constructor(guard: symbol) {
     if (guard !== CONSTRUCT_GUARD) {
       throw new TypeError(
-        'PreparedPassphraseItem cannot be constructed directly; it is produced by passphraseSealPrepare()',
+        'PreparedPassphraseItem cannot be constructed directly; it is produced by passphraseSealPrepare() / preparedPassphraseSealFromJson()',
       );
     }
   }
@@ -1778,12 +2209,20 @@ export class PreparedPassphraseItem {
   }
 }
 
-/** The phase-1 artifact of a passphrase seal: every item sealed, nothing uploaded. */
+/**
+ * The phase-1 artifact of a passphrase seal: every item sealed, nothing
+ * uploaded.
+ *
+ * Serializable via the versioned portable `prepared_passphrase_seal_json_v1`
+ * format (`preparedPassphraseSealToJson` / `preparedPassphraseSealFromJson`),
+ * so a caller can persist it and retry a publish without sealing again. It
+ * holds no secret: not the passphrase, not the content key, not the plaintext.
+ */
 export class PreparedPassphraseSeal {
   constructor(guard: symbol) {
     if (guard !== CONSTRUCT_GUARD) {
       throw new TypeError(
-        'PreparedPassphraseSeal cannot be constructed directly; use passphraseSealPrepare()',
+        'PreparedPassphraseSeal cannot be constructed directly; use passphraseSealPrepare() or preparedPassphraseSealFromJson()',
       );
     }
   }
@@ -1794,30 +2233,11 @@ export class PreparedPassphraseSeal {
   }
 
   /**
-   * The lowercase-hex SHA-256 fingerprint over the prepared items — a stable
-   * identity for the whole prepared set that seeds the upload keys.
+   * The lowercase-hex SHA-256 fingerprint of the canonical serialized form
+   * (with the fingerprint member itself omitted).
    */
   get preparedSha256(): string {
     return passphraseSealDataOf(this).preparedSha256;
-  }
-
-  /**
-   * The deterministic idempotency key for the item's ciphertext upload:
-   * `"pwseal1-" + prepared_sha256[..32] + "-" + itemIndex`. Deriving the key
-   * from the artifact (not from upload-time randomness) lets a crash-and-retry
-   * replay the original upload instead of paying for a second one.
-   *
-   * Throws a `RangeError` when `itemIndex` is out of range for `items`.
-   */
-  uploadIdempotencyKey(itemIndex: number): string {
-    const data = passphraseSealDataOf(this);
-    if (!Number.isInteger(itemIndex) || itemIndex < 0 || itemIndex >= data.itemsData.length) {
-      throw new RangeError(
-        `itemIndex ${itemIndex} out of range for ${data.itemsData.length} prepared item(s)`,
-      );
-    }
-    const fingerprint = data.preparedSha256.slice(0, UPLOAD_KEY_FINGERPRINT_CHARS);
-    return `${PASSPHRASE_UPLOAD_KEY_PREFIX}${fingerprint}-${itemIndex}`;
   }
 }
 
@@ -1825,7 +2245,7 @@ function passphraseSealDataOf(prepared: PreparedPassphraseSeal): PreparedPassphr
   const data = PASSPHRASE_SEAL_DATA.get(prepared);
   if (data === undefined) {
     throw new TypeError(
-      'PreparedPassphraseSeal must come from passphraseSealPrepare() or passphraseSealPrepareWithRng()',
+      'PreparedPassphraseSeal must come from passphraseSealPrepare() or preparedPassphraseSealFromJson()',
     );
   }
   return data;
@@ -1848,25 +2268,192 @@ function newPreparedPassphraseSeal(
   return prepared;
 }
 
+// =============================================================================
+// prepared_passphrase_seal_json_v1 serialization
+// =============================================================================
+
+/** Lower validated item data to the serialization document (no fingerprint). */
+function toPassphraseDocument(
+  itemsData: ReadonlyArray<PreparedPassphraseItemData>,
+): PreparedPassphraseSealDocument {
+  return {
+    version: PREPARED_PASSPHRASE_SEAL_JSON_VERSION,
+    items: itemsData.map((item) => {
+      const hashes: Record<string, string> = {};
+      for (const [alg, digest] of item.hashes) hashes[alg] = base64urlEncode(digest);
+      return {
+        item_id: item.itemId,
+        ciphertext: base64urlEncode(item.ciphertext),
+        hashes,
+        envelope: {
+          scheme: 1,
+          aead: SEALED_POE_AEAD,
+          nonce: base64urlEncode(item.nonce),
+          passphrase: {
+            alg: PASSPHRASE_KDF_ARGON2ID,
+            params: { m: item.params.m, t: item.params.t, p: item.params.p },
+            salt: base64urlEncode(item.salt),
+          },
+        },
+      };
+    }),
+  };
+}
+
 /**
- * The lowercase-hex SHA-256 fingerprint over the prepared items: the domain tag
- * followed by each item's `item_id` (a 64-char hex string, hashed as its ASCII
- * bytes) in order. Each ciphertext (and thus its `item_id`) already binds the
- * passphrase, salt, params, nonce, and hashes, so this is a complete content
- * fingerprint of the prepared set.
+ * Serialize a prepared passphrase seal to the portable
+ * `prepared_passphrase_seal_json_v1` form (canonical: compact,
+ * byte-order-sorted keys, `prepared_sha256` included).
  */
-function passphraseFingerprint(itemsData: ReadonlyArray<PreparedPassphraseItemData>): string {
-  const parts: Uint8Array[] = [utf8Encoder.encode(PASSPHRASE_FINGERPRINT_DOMAIN)];
-  for (const item of itemsData) parts.push(utf8Encoder.encode(item.itemId));
-  let total = 0;
-  for (const part of parts) total += part.length;
-  const buf = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    buf.set(part, offset);
-    offset += part.length;
+export function preparedPassphraseSealToJson(prepared: PreparedPassphraseSeal): string {
+  const data = passphraseSealDataOf(prepared);
+  const document = toPassphraseDocument(data.itemsData);
+  document.prepared_sha256 = data.preparedSha256;
+  return canonicalJson(document);
+}
+
+/** Walk the raw parse into the typed document, rejecting unknown members. */
+function walkPassphraseDocument(raw: unknown): PreparedPassphraseSealDocument {
+  const top = asStrictObject(raw, 'document', ['version', 'items', 'prepared_sha256']);
+  const version = requireString(top, 'version', 'document');
+  const rawItems = requireArray(top, 'items', 'document');
+  let preparedSha256: string | undefined;
+  if (top['prepared_sha256'] !== undefined) {
+    preparedSha256 = requireString(top, 'prepared_sha256', 'document');
   }
-  return bytesToHex(sha256(buf));
+
+  const items = rawItems.map((rawItem, index) => {
+    const context = `items[${index}]`;
+    const item = asStrictObject(rawItem, context, ['item_id', 'ciphertext', 'hashes', 'envelope']);
+    const envelopeContext = `${context}.envelope`;
+    const rawEnvelope = asStrictObject(item['envelope'], envelopeContext, [
+      'scheme',
+      'aead',
+      'nonce',
+      'passphrase',
+    ]);
+    const passphraseContext = `${envelopeContext}.passphrase`;
+    const rawPassphrase = asStrictObject(rawEnvelope['passphrase'], passphraseContext, [
+      'alg',
+      'params',
+      'salt',
+    ]);
+    const paramsContext = `${passphraseContext}.params`;
+    const rawParams = asStrictObject(rawPassphrase['params'], paramsContext, ['m', 't', 'p']);
+    return {
+      item_id: requireString(item, 'item_id', context),
+      ciphertext: requireString(item, 'ciphertext', context),
+      hashes: requireHashes(item, context),
+      envelope: {
+        scheme: requireInteger(rawEnvelope, 'scheme', envelopeContext),
+        aead: requireString(rawEnvelope, 'aead', envelopeContext),
+        nonce: requireString(rawEnvelope, 'nonce', envelopeContext),
+        passphrase: {
+          alg: requireString(rawPassphrase, 'alg', passphraseContext),
+          params: {
+            m: requireInteger(rawParams, 'm', paramsContext),
+            t: requireInteger(rawParams, 't', paramsContext),
+            p: requireInteger(rawParams, 'p', paramsContext),
+          },
+          salt: requireString(rawPassphrase, 'salt', passphraseContext),
+        },
+      },
+    } satisfies PreparedPassphraseItemDocument;
+  });
+
+  const document: PreparedPassphraseSealDocument = { version, items };
+  if (preparedSha256 !== undefined) document.prepared_sha256 = preparedSha256;
+  return document;
+}
+
+/** Decode and structurally validate one serialized passphrase item. */
+function decodePassphraseItem(
+  index: number,
+  item: PreparedPassphraseItemDocument,
+): PreparedPassphraseItemData {
+  const invalid = (detail: string): PreparedSealJsonError =>
+    invalidError(`items[${index}]: ${detail}`);
+  const { ciphertext, hashes } = decodeItemCommon(item, invalid);
+  if (ciphertext.length < PASSPHRASE_MIN_CIPHERTEXT_BYTES) {
+    throw invalid(
+      `ciphertext must be at least ${PASSPHRASE_MIN_CIPHERTEXT_BYTES} bytes (a key commitment and one authentication tag)`,
+    );
+  }
+
+  const envelope = item.envelope;
+  if (envelope.scheme !== 1) {
+    throw invalid(`envelope.scheme must be 1, got ${envelope.scheme}`);
+  }
+  if (envelope.aead !== SEALED_POE_AEAD) {
+    throw invalid(`envelope.aead must be ${JSON.stringify(SEALED_POE_AEAD)}`);
+  }
+  const nonce = base64urlDecode(envelope.nonce);
+  if (nonce === undefined || nonce.length !== PASSPHRASE_NONCE_BYTES) {
+    throw invalid(`envelope.nonce must be ${PASSPHRASE_NONCE_BYTES} bytes of unpadded base64url`);
+  }
+  if (envelope.passphrase.alg !== PASSPHRASE_KDF_ARGON2ID) {
+    throw invalid(`envelope.passphrase.alg must be ${JSON.stringify(PASSPHRASE_KDF_ARGON2ID)}`);
+  }
+  const salt = base64urlDecode(envelope.passphrase.salt);
+  if (salt === undefined || salt.length !== PASSPHRASE_SALT_BYTES) {
+    throw invalid(
+      `envelope.passphrase.salt must be ${PASSPHRASE_SALT_BYTES} bytes of unpadded base64url`,
+    );
+  }
+  // The same bounds the seal itself is built under, so a document that parses
+  // describes an envelope a recipient's open will not refuse on its cost, and
+  // a record that is not refused once its ciphertexts are stored and paid for.
+  const { m, t, p } = envelope.passphrase.params;
+  if (
+    m < PASSPHRASE_ARGON2_M_MIN ||
+    t < PASSPHRASE_ARGON2_T_MIN ||
+    p < PASSPHRASE_ARGON2_P_MIN ||
+    m > PASSPHRASE_ARGON2_CEILING.m ||
+    t > PASSPHRASE_ARGON2_CEILING.t ||
+    p > PASSPHRASE_ARGON2_CEILING.p
+  ) {
+    throw invalid(
+      `envelope.passphrase.params must satisfy ${PASSPHRASE_ARGON2_M_MIN} <= m <= ${PASSPHRASE_ARGON2_CEILING.m}, ${PASSPHRASE_ARGON2_T_MIN} <= t <= ${PASSPHRASE_ARGON2_CEILING.t}, ${PASSPHRASE_ARGON2_P_MIN} <= p <= ${PASSPHRASE_ARGON2_CEILING.p}`,
+    );
+  }
+  return { itemId: item.item_id, ciphertext, hashes, salt, nonce, params: { m, t, p } };
+}
+
+/**
+ * Parse and verify a portable `prepared_passphrase_seal_json_v1` document.
+ *
+ * As strict as `preparedSealFromJson`, with the same error codes: unknown
+ * members are refused, the stored `prepared_sha256` is recomputed and must
+ * match, every structural rule is re-validated (component lengths, `item_id` =
+ * SHA-256 of the ciphertext, the seal's AEAD and KDF, cost parameters within
+ * the sealing limits, a ciphertext long enough to hold a key commitment and
+ * one tag), and only the canonical serialization is accepted.
+ */
+export function preparedPassphraseSealFromJson(json: string): PreparedPassphraseSeal {
+  const document = walkPassphraseDocument(parseDocumentText(json));
+
+  if (document.version !== PREPARED_PASSPHRASE_SEAL_JSON_VERSION) {
+    throw new PreparedSealJsonError(
+      'UNSUPPORTED_VERSION',
+      `${JSON.stringify(document.version)} (expected ${JSON.stringify(
+        PREPARED_PASSPHRASE_SEAL_JSON_VERSION,
+      )})`,
+    );
+  }
+  const stored = verifyFingerprint(document);
+
+  if (document.items.length === 0) {
+    throw invalidError('items must be non-empty');
+  }
+  const itemsData = document.items.map((item, index) => decodePassphraseItem(index, item));
+  const prepared = newPreparedPassphraseSeal(itemsData, stored);
+
+  // Only the canonical serialization is accepted, for the reason given in
+  // `preparedSealFromJson`: one artifact, one verdict in every SDK.
+  if (!utf8BytesEqual(json, preparedPassphraseSealToJson(prepared))) {
+    throw invalidError('input is not the canonical serialization');
+  }
+  return prepared;
 }
 
 // =============================================================================
@@ -1929,24 +2516,18 @@ async function preparePassphrase(
     // The deterministic path draws salt (16 bytes) then nonce (24 bytes) from
     // the caller's rng and passes them; the secure path lets the crypto layer
     // draw them and reads them back off the returned envelope.
-    let sealArgs: {
-      plaintext: Uint8Array;
-      hashes: Record<string, Uint8Array>;
-      passphrase: string;
-      params: PassphraseKdfParams;
-      salt?: Uint8Array;
-      nonce?: Uint8Array;
-    } = { plaintext, hashes, passphrase: input.passphrase, params };
-    if (rng !== undefined) {
-      const salt = new Uint8Array(PASSPHRASE_SALT_BYTES);
-      rng(salt);
-      const nonce = new Uint8Array(PASSPHRASE_NONCE_BYTES);
-      rng(nonce);
-      sealArgs = { ...sealArgs, salt, nonce };
-    }
+    const sealArgs = { plaintext, hashes, passphrase: input.passphrase, params };
     let sealed: PassphraseSealedPoeOutput;
     try {
-      sealed = await passphraseSealedPoeSeal(sealArgs);
+      if (rng === undefined) {
+        sealed = await passphraseSealedPoeSeal(sealArgs);
+      } else {
+        const salt = new Uint8Array(PASSPHRASE_SALT_BYTES);
+        rng(salt);
+        const nonce = new Uint8Array(PASSPHRASE_NONCE_BYTES);
+        rng(nonce);
+        sealed = await passphraseSealedPoeSealDeterministic({ ...sealArgs, salt, nonce });
+      }
     } catch (error) {
       throw new SealPrepareError(
         'CRYPTO_FAILURE',
@@ -1963,7 +2544,7 @@ async function preparePassphrase(
     });
   }
 
-  return newPreparedPassphraseSeal(itemsData, passphraseFingerprint(itemsData));
+  return newPreparedPassphraseSeal(itemsData, fingerprintOf(toPassphraseDocument(itemsData)));
 }
 
 // =============================================================================
@@ -2052,7 +2633,9 @@ export async function encodePassphraseSealedRecord(
  * assemble the record over fixed-width `ar://` URI placeholders — plus a
  * fixed-width path-1 signature placeholder when signed — and canonically encode
  * it. A real `ar://` URI and a real path-1 COSE_Sign1 are both fixed-width, so
- * the measured length is the exact published `record_bytes`.
+ * the measured length is the exact published `record_bytes`. The canonical CBOR
+ * encoder measures it, not the record encoder, which would refuse a record
+ * whose signature is a placeholder.
  */
 function passphraseQuoteInput(
   prepared: PreparedPassphraseSeal,
@@ -2065,160 +2648,85 @@ function passphraseQuoteInput(
   const record: PoeRecord = signed
     ? { ...base, sigs: [{ cose_sign1: new Uint8Array(COSE_SIGN1_PATH1_BYTES) }] }
     : base;
-  let fileBytesTotal = 0;
-  for (const item of data.itemsData) fileBytesTotal += item.ciphertext.length;
   return {
-    recordBytes: encodePoeRecord(record).length,
+    recordBytes: encodeCanonicalCbor(record as unknown as CanonicalCborValue, {
+      omitUndefined: true,
+    }).length,
     recipientCount: 0,
-    fileBytesTotal,
+    fileSizes: data.itemsData.map((item) => item.ciphertext.length),
+  };
+}
+
+function passphraseTarget(prepared: PreparedPassphraseSeal): SubmitTarget {
+  return {
+    prepared,
+    items: passphraseSealDataOf(prepared).itemsData,
+    quoteInput: (signed, supersedes) => passphraseQuoteInput(prepared, signed, supersedes),
+    encode: (uris, supersedes, signer) =>
+      encodePassphraseSealedRecord(prepared, uris, supersedes, signer),
   };
 }
 
 /**
  * Price a prepared passphrase seal without uploading anything — the preview UIs
- * show before the user commits to storage.
+ * show before the user commits to storage. The returned quote may later be
+ * passed to `submitPassphraseSealed` via `SubmitPassphraseSealedInput.quote`.
  */
 export async function quotePreparedPassphraseSeal(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: QuotePreparedPassphraseSealInput,
 ): Promise<QuoteResponse> {
-  if (input.signer !== undefined) assertSigner(input.signer);
-  const quoteInput = passphraseQuoteInput(
-    input.prepared,
-    input.signer !== undefined,
-    input.supersedes,
-  );
-  return postQuote(config, quoteInput);
+  return quoteTarget(transport, passphraseTarget(input.prepared), input);
 }
-
-// =============================================================================
-// Phase 2 — submitPassphraseSealed
-// =============================================================================
 
 /**
- * Submit a prepared passphrase seal: quote → price-cap check → per-item
- * ciphertext upload (skipping items covered by validated receipts) → quote
- * refresh if an upload outlived the price lock → encode (optionally sign) →
- * publish.
- *
- * Rejects with `SubmitSealedError`; a failure after any upload completed
- * carries the finished receipts for resume via
- * `SubmitPassphraseSealedInput.uploaded`.
+ * Phase 2 of the passphrase path: submit a `PreparedPassphraseSeal`. Rejects
+ * with `SubmitSealedError`, whose fields are what the retry passes back in.
  */
 export async function submitPassphraseSealed(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: SubmitPassphraseSealedInput,
 ): Promise<SealedSubmission> {
-  const data = passphraseSealDataOf(input.prepared);
-
-  // Everything that can be validated without the network fails before the
-  // quote is spent: the signer shape, the supersedes format, the price cap's
-  // own format, the receipts.
-  let maxUsdMicros: bigint | undefined;
-  let resumed: Map<number, UploadReceipt>;
-  try {
-    if (input.signer !== undefined) assertSigner(input.signer);
-    if (input.supersedes !== undefined) parseSupersedesHex(input.supersedes);
-    maxUsdMicros = normalizeMaxUsdMicros(input.maxUsdMicros);
-    resumed = validateReceipts(data.itemsData, input.uploaded ?? []);
-  } catch (error) {
-    throw new SubmitSealedError([], error);
-  }
-
-  const quoteInput = passphraseQuoteInput(
-    input.prepared,
-    input.signer !== undefined,
-    input.supersedes,
-  );
-
-  let quote: QuoteResponse;
-  try {
-    quote =
-      input.quote !== undefined && quoteIsFresh(input.quote)
-        ? input.quote
-        : await postQuote(config, quoteInput);
-    enforceMaxUsdMicros(maxUsdMicros, quote);
-  } catch (error) {
-    throw new SubmitSealedError(receiptsInIndexOrder(resumed), error);
-  }
-
-  const uploads: UploadReceipt[] = [];
-  for (let index = 0; index < data.itemsData.length; index++) {
-    const item = data.itemsData[index]!;
-    const receipt = resumed.get(index);
-    if (receipt !== undefined) {
-      resumed.delete(index);
-      uploads.push(receipt);
-      continue;
-    }
-    const key = input.prepared.uploadIdempotencyKey(index);
-    try {
-      const uri = await uploadBlob(config, item.ciphertext, key, input.chunkBytes);
-      uploads.push({
-        itemId: item.itemId,
-        uri,
-        ciphertextSha256: cloneBytes(sha256(item.ciphertext)),
-        bytes: item.ciphertext.length,
-      });
-    } catch (error) {
-      uploads.push(...receiptsInIndexOrder(resumed));
-      throw new SubmitSealedError(uploads, error);
-    }
-  }
-
-  try {
-    quote = await refreshQuoteIfStale(config, quote, quoteInput, maxUsdMicros);
-
-    const uris = uploads.map((receipt) => receipt.uri);
-    const recordBytes = await encodePassphraseSealedRecord(
-      input.prepared,
-      uris,
-      input.supersedes,
-      input.signer,
-    );
-    const response = await postPublish(
-      config,
-      bytesToHex(recordBytes),
-      quote.quote_id,
-      input.idempotencyKey,
-    );
-    return { response, recordBytes, uris, uploads, quote };
-  } catch (error) {
-    throw new SubmitSealedError(uploads, error);
-  }
+  return submitPrepared(transport, passphraseTarget(input.prepared), input);
 }
-
-// =============================================================================
-// One-shot wrapper
-// =============================================================================
 
 /**
  * One-shot passphrase publish: `passphraseSealPrepare` followed by
  * `submitPassphraseSealed`.
  *
- * Rejects with `SubmitSealedError`; see `submitPassphraseSealed`.
+ * Rejects with `SubmitSealedError`; retry with the same input and the error
+ * added, `publishPassphraseSealed({ ...input, retry: error })`, so nothing is
+ * sealed, stored or published twice.
  */
 export async function publishPassphraseSealed(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: PublishPassphraseSealedInput,
 ): Promise<SealedSubmission> {
+  const earlier = resumeFrom(
+    input.retry,
+    (prepared): prepared is PreparedPassphraseSeal => prepared instanceof PreparedPassphraseSeal,
+  );
   let prepared: PreparedPassphraseSeal;
-  try {
-    prepared = await passphraseSealPrepare({
-      items: input.items,
-      passphrase: input.passphrase,
-      ...(input.hashAlgs !== undefined ? { hashAlgs: input.hashAlgs } : {}),
-      ...(input.params !== undefined ? { params: input.params } : {}),
-    });
-  } catch (error) {
-    throw new SubmitSealedError([], error);
+  if (earlier !== undefined) {
+    prepared = earlier.prepared;
+  } else {
+    try {
+      prepared = await passphraseSealPrepare({
+        items: input.items,
+        passphrase: input.passphrase,
+        ...(input.hashAlgs !== undefined ? { hashAlgs: input.hashAlgs } : {}),
+        ...(input.params !== undefined ? { params: input.params } : {}),
+      });
+    } catch (error) {
+      throw new SubmitSealedError({ uploads: [], cause: error });
+    }
   }
-  return submitPassphraseSealed(config, {
+  return submitPassphraseSealed(transport, {
     prepared,
+    ...earlier?.progress,
     ...(input.signer !== undefined ? { signer: input.signer } : {}),
     ...(input.maxUsdMicros !== undefined ? { maxUsdMicros: input.maxUsdMicros } : {}),
     ...(input.supersedes !== undefined ? { supersedes: input.supersedes } : {}),
-    ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
     ...(input.chunkBytes !== undefined ? { chunkBytes: input.chunkBytes } : {}),
   });
 }
@@ -2228,21 +2736,44 @@ export async function publishPassphraseSealed(
 // =============================================================================
 
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const BASE64URL_CODES = new TextEncoder().encode(BASE64URL_ALPHABET);
+const asciiDecoder = new TextDecoder();
 
-/** Unpadded base64url of a byte array. */
+/**
+ * Unpadded base64url of a byte array.
+ *
+ * Runs over whole ciphertexts (a prepared item embeds its ciphertext in the
+ * document that is fingerprinted and serialized), so it must cost O(1) heap
+ * objects per input byte: the digits are written into one byte buffer and
+ * turned into a string in a single step. Appending one character at a time
+ * to a string builds a rope of one node per digit, which for a ciphertext of
+ * tens of megabytes is gigabytes of heap and an out-of-memory abort before
+ * the string is ever flattened.
+ */
 function base64urlEncode(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]!;
-    const b1 = bytes[i + 1];
-    const b2 = bytes[i + 2];
-    const triple = (b0 << 16) | ((b1 ?? 0) << 8) | (b2 ?? 0);
-    out += BASE64URL_ALPHABET[(triple >> 18) & 0x3f]!;
-    out += BASE64URL_ALPHABET[(triple >> 12) & 0x3f]!;
-    if (b1 !== undefined) out += BASE64URL_ALPHABET[(triple >> 6) & 0x3f]!;
-    if (b2 !== undefined) out += BASE64URL_ALPHABET[triple & 0x3f]!;
+  const fullTriples = Math.floor(bytes.length / 3);
+  const rest = bytes.length - fullTriples * 3;
+  const out = new Uint8Array(fullTriples * 4 + (rest === 0 ? 0 : rest + 1));
+  let o = 0;
+  let i = 0;
+  for (; i < fullTriples * 3; i += 3) {
+    const triple = (bytes[i]! << 16) | (bytes[i + 1]! << 8) | bytes[i + 2]!;
+    out[o++] = BASE64URL_CODES[(triple >> 18) & 0x3f]!;
+    out[o++] = BASE64URL_CODES[(triple >> 12) & 0x3f]!;
+    out[o++] = BASE64URL_CODES[(triple >> 6) & 0x3f]!;
+    out[o++] = BASE64URL_CODES[triple & 0x3f]!;
   }
-  return out;
+  if (rest === 1) {
+    const triple = bytes[i]! << 16;
+    out[o] = BASE64URL_CODES[(triple >> 18) & 0x3f]!;
+    out[o + 1] = BASE64URL_CODES[(triple >> 12) & 0x3f]!;
+  } else if (rest === 2) {
+    const triple = (bytes[i]! << 16) | (bytes[i + 1]! << 8);
+    out[o] = BASE64URL_CODES[(triple >> 18) & 0x3f]!;
+    out[o + 1] = BASE64URL_CODES[(triple >> 12) & 0x3f]!;
+    out[o + 2] = BASE64URL_CODES[(triple >> 6) & 0x3f]!;
+  }
+  return asciiDecoder.decode(out);
 }
 
 function base64urlValue(code: number): number | undefined {

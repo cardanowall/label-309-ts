@@ -4,14 +4,19 @@
 // server-side (assembles chunks at their declared offsets, verifies the
 // per-chunk Digest, and returns the create/chunk/status/complete/attempt
 // shapes) so the assertions check real end-state (assembled bytes -> URI,
-// resume gap, dedup short-circuit, accepted -> poll) rather than request copy.
+// resume gap, dedup short-circuit, accepted -> poll, which requests a failure
+// leads to) rather than request copy.
 
 import { sha256 as nobleSha256 } from '@noble/hashes/sha2.js';
 import { describe, expect, it, vi } from 'vitest';
 
+import { Label309HttpError } from './http-error';
 import { InsufficientFundsError } from './insufficient-funds-error';
 import { Label309Client } from './label-309-client';
-import { ResumableUploadError } from './resumable-upload';
+import { PartialUploadError } from './partial-upload-error';
+import { RequestTimeoutError } from './request-timeout-error';
+import { ResumableUploadError, sessionLeftBy } from './resumable-upload';
+import type { ClientTimeouts } from './types';
 
 const JSON_CT = 'application/json';
 
@@ -33,16 +38,45 @@ function problemResponse(code: string, status: number, detail = code): Response 
   );
 }
 
-function makeClient(fetchMock: ReturnType<typeof vi.fn>): Label309Client {
+function makeClient(
+  fetchMock: ReturnType<typeof vi.fn>,
+  timeouts?: Partial<ClientTimeouts>,
+): Label309Client {
   return new Label309Client({
     baseUrl: 'https://cardanowall.com/api/v1',
     apiKey: 'opaque-bearer-token',
     fetch: fetchMock as unknown as typeof globalThis.fetch,
+    ...(timeouts !== undefined ? { timeouts } : {}),
   });
+}
+
+/** The error a call rejects with; fails the test if it resolves instead. */
+async function rejection(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => {
+      throw new Error('expected the call to reject');
+    },
+    (error: unknown) => error,
+  );
+}
+
+function requestPath(url: string | URL): string {
+  return new URL(typeof url === 'string' ? url : url.toString()).pathname;
+}
+
+function requestMethod(init: RequestInit | undefined): string {
+  return (init?.method ?? 'GET').toUpperCase();
 }
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** The digest and the length of the file in a single-request upload. */
+async function uploadedFile(init: RequestInit | undefined) {
+  const file = (init!.body as FormData).get('file_0') as Blob;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return { sha256: bytesToHex(nobleSha256(bytes)), bytes: bytes.length };
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -122,8 +156,7 @@ function makeFakeGateway(opts: FakeGatewayOptions) {
             idx: 0,
             ok: true,
             uri: opts.uri ?? `ar://${'S'.repeat(43)}`,
-            sha256: '00'.repeat(32),
-            bytes: 1,
+            ...(await uploadedFile(init)),
           },
         ],
       });
@@ -359,36 +392,33 @@ describe('uploadResumable — resume', () => {
     const file = new Uint8Array(40);
     for (let i = 0; i < file.length; i++) file[i] = (i + 1) & 0xff;
 
-    // First pass: create + upload chunk 0 and 1, then abort before chunk 2.
-    const ac = new AbortController();
-    let putsBeforeAbort = 0;
+    // First pass: chunks 0 and 1 land, then the gateway answers 503 for chunk 2
+    // until the retries run out.
     const original = gw.fetchMock.getMockImplementation()!;
     gw.fetchMock.mockImplementation(async (url, init) => {
-      const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
-      if (path.includes('/chunks/')) {
-        putsBeforeAbort++;
-        if (putsBeforeAbort > 2) {
-          ac.abort();
-          throw new ResumableUploadError('ABORTED', 'upload aborted');
-        }
+      if (requestPath(url).endsWith('/chunks/2')) {
+        return problemResponse('service-unavailable', 503);
       }
       return original(url, init);
     });
 
-    await expect(
+    const stopped = await rejection(
       client.poe.uploadResumable({
         source: file,
         threshold: 16,
         chunkBytes: 16,
         parallelism: 1,
-        signal: ac.signal,
+        maxRetries: 0,
       }),
-    ).rejects.toBeDefined();
+    );
+    expect(stopped).toBeInstanceOf(ResumableUploadError);
+    const sessionId = (stopped as ResumableUploadError).sessionId;
+    expect(sessionId).toBe('sess-0001');
 
     const putsAfterFirstPass = gw.calls.put;
     expect(putsAfterFirstPass).toBe(2); // only chunks 0 and 1 landed
 
-    // Restore the plain gateway and resume with the same session id.
+    // The gateway recovers; resume with the session the error named.
     gw.fetchMock.mockImplementation(original);
     const statusBefore = gw.calls.status;
 
@@ -396,7 +426,7 @@ describe('uploadResumable — resume', () => {
       source: file,
       threshold: 16,
       chunkBytes: 16,
-      sessionId: 'sess-0001',
+      sessionId: sessionId!,
     });
 
     expect(result.uri).toBe(`ar://${'R'.repeat(43)}`);
@@ -470,30 +500,26 @@ describe('uploadResumable — resume', () => {
   });
 });
 
-describe('uploadResumable — resume bounds the final chunk against the server total', () => {
-  it('a source that grew after create still sends the declared remainder, never over-reading', async () => {
-    // The session was created over a 40-byte file in 16-byte chunks: 3 chunks of
-    // (16, 16, 8). The gateway already holds chunks 0 and 1 and reports only the
-    // final chunk (index 2) as missing, with total_bytes=40 / chunk_bytes=16.
-    // Between attempts the LOCAL source grew to 64 bytes. The helper must bound
-    // the final chunk against the server-declared total (40), so chunk 2 is the
-    // declared 8-byte remainder [32, 40) and never the 16 bytes a grown-local
-    // recompute would over-read — which would also contradict the declared digest.
-    const SERVER_TOTAL = 40;
-    const SERVER_CHUNK = 16;
-    const putBodies: Array<{ index: number; bytes: Uint8Array }> = [];
-
+describe('uploadResumable — resume refuses a source of another size', () => {
+  // A session fixes the total, the digest and the chunk grid when it is
+  // created. A local source of another size is not the file it was created
+  // for, so nothing of it may be sent into the session.
+  it.each([
+    ['larger', 64],
+    ['smaller', 24],
+  ])('a %s source sends no chunk and leaves the session in place', async (_label, localSize) => {
+    const requests: string[] = [];
     const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit): Promise<Response> => {
-      const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
-      const method = (init?.method ?? 'GET').toUpperCase();
-
+      const path = requestPath(url);
+      const method = requestMethod(init);
+      requests.push(`${method} ${path}`);
       if (path.match(/\/sessions\/([^/]+)$/) && method === 'GET') {
         return jsonResponse({
-          session_id: 'sess-grew',
+          session_id: 'sess-size',
           state: 'open',
           sha256: '00'.repeat(32),
-          total_bytes: SERVER_TOTAL,
-          chunk_bytes: SERVER_CHUNK,
+          total_bytes: 40,
+          chunk_bytes: 16,
           chunk_count: 3,
           received: [0, 1],
           missing: [2],
@@ -502,57 +528,61 @@ describe('uploadResumable — resume bounds the final chunk against the server t
           uri: null,
         });
       }
-      if (path.match(/\/sessions\/[^/]+\/chunks\/(\d+)$/) && method === 'PUT') {
-        const index = Number(path.match(/\/chunks\/(\d+)$/)![1]);
-        putBodies.push({ index, bytes: await bodyBytes(init?.body) });
-        return jsonResponse({ index, received: [0, 1, 2], remaining: 0, complete: true });
-      }
-      if (path.match(/\/sessions\/[^/]+\/complete$/) && method === 'POST') {
-        return jsonResponse({
-          ok: true,
-          uri: `ar://${'G'.repeat(43)}`,
-          sha256: '00'.repeat(32),
-          bytes: SERVER_TOTAL,
-          charged_usd_micros: 99,
-        });
-      }
       throw new Error(`unexpected ${method} ${path}`);
     });
     const client = makeClient(fetchMock);
 
-    // Local source is now LARGER (64 bytes) than the 40 declared at create time.
-    const grown = new Uint8Array(64);
-    for (let i = 0; i < grown.length; i++) grown[i] = (i + 1) & 0xff;
+    const error = await rejection(
+      client.poe.uploadResumable({
+        source: new Uint8Array(localSize).fill(0x11),
+        threshold: 16,
+        chunkBytes: 16,
+        sessionId: 'sess-size',
+      }),
+    );
 
-    const result = await client.poe.uploadResumable({
-      source: grown,
-      threshold: 16,
-      chunkBytes: 16,
-      sessionId: 'sess-grew',
-    });
+    expect(error).toBeInstanceOf(ResumableUploadError);
+    expect(error).toMatchObject({ code: 'SOURCE_MISMATCH', sessionId: 'sess-size' });
+    // The status read is the only request: no chunk, no completion, no delete.
+    expect(requests).toEqual(['GET /api/v1/poe/uploads/sessions/sess-size']);
+  });
 
-    expect(result.uri).toBe(`ar://${'G'.repeat(43)}`);
-    // Exactly one chunk was sent: the final missing index.
-    expect(putBodies).toHaveLength(1);
-    const finalChunk = putBodies[0]!;
-    expect(finalChunk.index).toBe(2);
-    // The final chunk is the declared 8-byte remainder [32, 40) of the ORIGINAL
-    // 40-byte declaration, not 16 bytes pulled from the grown local source.
-    expect(finalChunk.bytes.byteLength).toBe(SERVER_TOTAL - 2 * SERVER_CHUNK);
-    expect(Array.from(finalChunk.bytes)).toEqual(Array.from(grown.subarray(32, 40)));
-    // The result bytes reflect the server-declared total, not the live source size.
-    expect(result.bytes).toBe(SERVER_TOTAL);
+  it('refuses even a session that already completed, instead of handing back its uri', async () => {
+    const fetchMock = vi.fn(async (): Promise<Response> =>
+      jsonResponse({
+        session_id: 'sess-other',
+        state: 'completed',
+        sha256: 'cd'.repeat(32),
+        total_bytes: 40,
+        chunk_bytes: 16,
+        chunk_count: 3,
+        received: [0, 1, 2],
+        missing: [],
+        expires_at: '2026-06-09T00:00:00Z',
+        attempt_id: null,
+        uri: `ar://${'Q'.repeat(43)}`,
+      }),
+    );
+
+    const error = await rejection(
+      makeClient(fetchMock).poe.uploadResumable({
+        source: new Uint8Array(64),
+        threshold: 16,
+        sessionId: 'sess-other',
+      }),
+    );
+
+    expect(error).toMatchObject({ code: 'SOURCE_MISMATCH', sessionId: 'sess-other' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('uploadResumable — resume adopts the server digest, never re-hashing the source', () => {
   it('does NOT stream the whole source on resume, reads only the missing ranges, and returns the server status sha256', async () => {
-    // A session content-addressed by the digest declared at CREATE time. The
-    // local source has since GROWN (64 bytes) past the original 40-byte
-    // declaration, and its bytes differ from what was originally hashed. A
-    // correct resume must (a) never re-read the whole local source to recompute
-    // a digest (the point of resumable upload), and (b) return the
-    // server-declared digest, not a locally recomputed one over the grown bytes.
+    // A session content-addressed by the digest declared at CREATE time. A
+    // resume must (a) never re-read the whole local source to recompute a
+    // digest (the point of resumable upload), and (b) return the
+    // server-declared digest, not one computed locally.
     const SERVER_TOTAL = 40;
     const SERVER_CHUNK = 16;
     const SERVER_SHA = 'ab'.repeat(32); // the digest declared at create time
@@ -560,20 +590,19 @@ describe('uploadResumable — resume adopts the server digest, never re-hashing 
     let streamCalls = 0;
 
     // A ResumableSource whose stream() (the whole-file hash pass) and slice()
-    // (per-chunk reads) are counting spies. The underlying bytes are LARGER than
-    // the server-declared total to model a source that grew after create.
-    const grownBytes = new Uint8Array(64);
-    for (let i = 0; i < grownBytes.length; i++) grownBytes[i] = (i + 1) & 0xff;
+    // (per-chunk reads) are counting spies.
+    const localBytes = new Uint8Array(SERVER_TOTAL);
+    for (let i = 0; i < localBytes.length; i++) localBytes[i] = (i + 1) & 0xff;
     const spySource = {
-      size: grownBytes.byteLength,
+      size: localBytes.byteLength,
       slice(start: number, end: number): Uint8Array {
         sliceRanges.push([start, end]);
-        return grownBytes.subarray(start, end);
+        return localBytes.subarray(start, end);
       },
       stream(): AsyncIterable<Uint8Array> {
         streamCalls++;
         return (async function* () {
-          yield grownBytes;
+          yield localBytes;
         })();
       },
     };
@@ -625,27 +654,38 @@ describe('uploadResumable — resume adopts the server digest, never re-hashing 
     // The whole-file hash pass (stream()) was NEVER invoked on resume — the
     // helper adopts the server digest instead of re-reading the source.
     expect(streamCalls).toBe(0);
-    // The source was read ONLY for the single missing chunk range, bounded to the
-    // server-declared total (the 8-byte remainder [32, 40)), never [0, 64).
+    // The source was read ONLY for the single missing chunk range (the 8-byte
+    // remainder [32, 40)).
     expect(sliceRanges).toEqual([[32, 40]]);
     expect(putBodies).toHaveLength(1);
     expect(putBodies[0]!.index).toBe(2);
     expect(putBodies[0]!.bytes.byteLength).toBe(SERVER_TOTAL - 2 * SERVER_CHUNK);
     // The returned digest is the SERVER-declared one, NOT a hash recomputed over
-    // the grown local source.
+    // the local source.
     expect(result.sha256).toBe(SERVER_SHA);
-    expect(result.sha256).not.toBe(bytesToHex(nobleSha256(grownBytes)));
+    expect(result.sha256).not.toBe(bytesToHex(nobleSha256(localBytes)));
     expect(result.bytes).toBe(SERVER_TOTAL);
     expect(result.uri).toBe(`ar://${'Z'.repeat(43)}`);
   });
 
-  it('returns the server status sha256 (not a local hash) on a completed-session resume', async () => {
-    // The session is already completed server-side. The resume must short-circuit
-    // to the server's recorded digest/uri/total without touching the local source.
+  // The gateway has the file already. What storing it cost stands in the answer
+  // to the completion only, so that is asked for again; the source is not read.
+  it.each([
+    {
+      name: 'names the charge of a session that was completed before',
+      complete: { charged_usd_micros: 35 },
+      charge: 35,
+    },
+    {
+      name: 'still returns the stored file when the gateway does not complete a session twice',
+      complete: undefined,
+      charge: undefined,
+    },
+  ])('$name', async ({ complete, charge }) => {
     const SERVER_SHA = 'cd'.repeat(32);
     let streamCalls = 0;
     let sliceCalls = 0;
-    const localBytes = new Uint8Array(64).fill(0x9e); // differs from what was stored
+    const localBytes = new Uint8Array(40).fill(0x9e);
     const spySource = {
       size: localBytes.byteLength,
       slice(start: number, end: number): Uint8Array {
@@ -678,6 +718,16 @@ describe('uploadResumable — resume adopts the server digest, never re-hashing 
           uri: `ar://${'Q'.repeat(43)}`,
         });
       }
+      if (path.endsWith('/sessions/sess-done/complete') && method === 'POST') {
+        if (complete === undefined) return problemResponse('conflict', 409);
+        return jsonResponse({
+          ok: true,
+          uri: `ar://${'Q'.repeat(43)}`,
+          sha256: SERVER_SHA,
+          bytes: 40,
+          ...complete,
+        });
+      }
       throw new Error(`unexpected ${method} ${path}`);
     });
     const client = makeClient(fetchMock);
@@ -692,6 +742,7 @@ describe('uploadResumable — resume adopts the server digest, never re-hashing 
     expect(result.uri).toBe(`ar://${'Q'.repeat(43)}`);
     expect(result.sha256).toBe(SERVER_SHA);
     expect(result.bytes).toBe(40);
+    expect(result.chargedUsdMicros).toBe(charge);
     // Neither the whole-file hash pass nor any chunk read touched the local source.
     expect(streamCalls).toBe(0);
     expect(sliceCalls).toBe(0);
@@ -714,6 +765,7 @@ describe('uploadResumable — create-time dedup', () => {
     });
 
     expect(result.deduplicated).toBe(true);
+    expect(result.chargedUsdMicros).toBe(0);
     expect(result.uri).toBe(`ar://${'D'.repeat(43)}`);
     expect(gw.calls.create).toBe(1);
     expect(gw.calls.put).toBe(0);
@@ -763,12 +815,14 @@ describe('uploadResumable — accepted completion', () => {
     // A committed attempt that charged the number 0 deduped against stored bytes.
     expect(result.uri).toBe(`ar://${'E'.repeat(43)}`);
     expect(result.deduplicated).toBe(true);
+    expect(result.chargedUsdMicros).toBe(0);
   });
 
   it('fails with the released reason when the polled attempt is released', async () => {
     // The attempt endpoint reaches 'released' (terminal failure) instead of
     // 'committed'; the helper surfaces the server's reason and does not return a uri.
     let polls = 0;
+    let deletes = 0;
     const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit): Promise<Response> => {
       const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
       const method = (init?.method ?? 'GET').toUpperCase();
@@ -793,10 +847,10 @@ describe('uploadResumable — accepted completion', () => {
       if (path.match(/\/sessions\/[^/]+\/complete$/) && method === 'POST') {
         return jsonResponse({ accepted: true, attempt_id: 'att-rel' });
       }
-      // A released attempt is a terminal failure, so the driver abandons the
-      // session; the gateway answers the DELETE with 204. (Without this the
-      // abandon would mask the real ATTEMPT_FAILED reason with SESSION_FAILED.)
+      // A released attempt is the gateway's verdict on the session, so the
+      // driver deletes it.
       if (path.match(/\/sessions\/([^/]+)$/) && method === 'DELETE') {
+        deletes++;
         return new Response(null, { status: 204 });
       }
       if (path.match(/\/uploads\/attempts\/([^/]+)$/) && method === 'GET') {
@@ -828,8 +882,10 @@ describe('uploadResumable — accepted completion', () => {
       client.poe.uploadResumable({ source: file, threshold: 8, chunkBytes: 16 }),
     ).rejects.toMatchObject({
       code: 'ATTEMPT_FAILED',
+      attemptId: 'att-rel',
       message: expect.stringContaining('provider_rejected'),
     });
+    expect(deletes).toBe(1);
   });
 });
 
@@ -870,78 +926,96 @@ describe('uploadResumable — funding error at create', () => {
   );
 });
 
-describe('uploadResumable — terminal chunk error fails fast', () => {
+describe('uploadResumable — a refusal is not retried', () => {
   // A deterministic 4xx on a chunk PUT (400 chunk-size-mismatch, 400
   // chunk-digest-mismatch, 409 chunk-conflict) cannot be fixed by resending the
   // same bytes: the helper must FAIL FAST with the real problem code and NOT
-  // retry. Only transient failures (5xx/429/408/network) are retried.
+  // retry. Only passing failures (5xx/429/408/network/timeout) are retried.
+  // The refusal is about that one request: the session and the chunks it
+  // already holds stay.
   it.each([
     ['chunk-size-mismatch', 400],
     ['chunk-digest-mismatch', 400],
     ['chunk-conflict', 409],
-  ])('does not retry a %s (%d) chunk PUT and surfaces the problem code', async (code, status) => {
-    let putCount = 0;
-    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit): Promise<Response> => {
-      const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
-      const method = (init?.method ?? 'GET').toUpperCase();
-      if (path.endsWith('/poe/uploads/sessions') && method === 'POST') {
-        const body = JSON.parse(init!.body as string) as { total_bytes: number };
-        return jsonResponse(
-          {
-            session_id: 'sess-term',
-            chunk_bytes: 16,
-            chunk_count: Math.ceil(body.total_bytes / 16),
-            received: [],
-            expires_at: '2026-06-09T00:00:00Z',
-            max_chunk_bytes: 94_371_840,
-          },
-          201,
-        );
-      }
-      if (path.match(/\/sessions\/[^/]+\/chunks\/(\d+)$/) && method === 'PUT') {
-        putCount++;
-        return problemResponse(code, status);
-      }
-      // The terminal chunk error fails the upload, so the driver abandons the
-      // session; the gateway answers the DELETE with 204. (Without this the
-      // abandon would mask the real chunk problem code with SESSION_FAILED.)
-      if (path.match(/\/sessions\/([^/]+)$/) && method === 'DELETE') {
-        return new Response(null, { status: 204 });
-      }
-      throw new Error(`unexpected ${method} ${path}`);
-    });
-    const client = makeClient(fetchMock);
+  ])(
+    'sends a %s (%d) chunk PUT once, raises the typed error and keeps the session',
+    async (code, status) => {
+      let putCount = 0;
+      let deletes = 0;
+      const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit): Promise<Response> => {
+        const path = requestPath(url);
+        const method = requestMethod(init);
+        if (path.endsWith('/poe/uploads/sessions') && method === 'POST') {
+          const body = JSON.parse(init!.body as string) as { total_bytes: number };
+          return jsonResponse(
+            {
+              session_id: 'sess-term',
+              chunk_bytes: 16,
+              chunk_count: Math.ceil(body.total_bytes / 16),
+              received: [],
+              expires_at: '2026-06-09T00:00:00Z',
+              max_chunk_bytes: 94_371_840,
+            },
+            201,
+          );
+        }
+        if (path.match(/\/sessions\/[^/]+\/chunks\/(\d+)$/) && method === 'PUT') {
+          putCount++;
+          return problemResponse(code, status);
+        }
+        if (path.match(/\/sessions\/([^/]+)$/) && method === 'DELETE') {
+          deletes++;
+          return new Response(null, { status: 204 });
+        }
+        throw new Error(`unexpected ${method} ${path}`);
+      });
+      const client = makeClient(fetchMock);
 
-    const file = new Uint8Array(40).fill(0x66);
-    await expect(
-      client.poe.uploadResumable({
-        source: file,
-        threshold: 16,
-        chunkBytes: 16,
-        parallelism: 1,
-        // A generous retry budget; a terminal error must short-circuit it.
-        maxChunkRetries: 5,
-      }),
-    ).rejects.toMatchObject({ code, httpStatus: status });
-    // Exactly one PUT for the first chunk: the terminal error was not retried.
-    expect(putCount).toBe(1);
-  });
+      const file = new Uint8Array(40).fill(0x66);
+      const error = await rejection(
+        client.poe.uploadResumable({
+          source: file,
+          threshold: 16,
+          chunkBytes: 16,
+          parallelism: 1,
+          // A generous retry budget; a refusal must short-circuit it.
+          maxRetries: 5,
+        }),
+      );
+      expect(error).toBeInstanceOf(Label309HttpError);
+      expect(error).toMatchObject({ code, httpStatus: status });
+      // Exactly one PUT for the first chunk: the refusal was not retried.
+      expect(putCount).toBe(1);
+      expect(deletes).toBe(0);
+      expect(sessionLeftBy(error)).toBe('sess-term');
+    },
+  );
+});
 
-  it('retries a transient 503 chunk PUT and then succeeds', async () => {
-    let firstChunkPuts = 0;
+describe('uploadResumable — a passing failure is retried', () => {
+  it('sends a chunk again after a network error, a timeout and a 429 with Retry-After', async () => {
     const gw = makeFakeGateway({ chunkBytes: 16, uri: `ar://${'T'.repeat(43)}` });
     const original = gw.fetchMock.getMockImplementation()!;
+    const firstChunkAttempts: number[] = [];
     gw.fetchMock.mockImplementation(async (url, init) => {
-      const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
-      const m = path.match(/\/chunks\/(\d+)$/);
-      if (m && Number(m[1]) === 0) {
-        firstChunkPuts++;
-        // Fail the first PUT of chunk 0 transiently, then let it through.
-        if (firstChunkPuts === 1) return problemResponse('service-unavailable', 503);
+      if (requestPath(url).endsWith('/chunks/0')) {
+        firstChunkAttempts.push(performance.now());
+        switch (firstChunkAttempts.length) {
+          case 1:
+            // The connection breaks before any answer.
+            throw new TypeError('fetch failed');
+          case 2:
+            // No answer at all: only the client's own time limit ends this.
+            return new Promise<Response>(() => undefined);
+          case 3:
+            return new Response(null, { status: 429, headers: { 'retry-after': '1' } });
+          default:
+        }
       }
       return original(url, init);
     });
-    const client = makeClient(gw.fetchMock);
+    // A 16-byte chunk adds nothing to the base limit, so each request gets 40 ms.
+    const client = makeClient(gw.fetchMock, { requestMs: 40 });
 
     const file = new Uint8Array(40);
     for (let i = 0; i < file.length; i++) file[i] = (i * 3) & 0xff;
@@ -953,10 +1027,232 @@ describe('uploadResumable — terminal chunk error fails fast', () => {
     });
 
     expect(result.uri).toBe(`ar://${'T'.repeat(43)}`);
-    // Chunk 0 was retried (failed once, then succeeded) — the transient error
-    // was not treated as terminal.
-    expect(firstChunkPuts).toBeGreaterThanOrEqual(2);
+    expect(firstChunkAttempts).toHaveLength(4);
     expect(bytesToHex(gw.assembled())).toBe(bytesToHex(file));
+    // The gateway asked for a second of patience; the chunk was not sent again
+    // any sooner (a little slack for timer granularity).
+    expect(firstChunkAttempts[3]! - firstChunkAttempts[2]!).toBeGreaterThanOrEqual(990);
+    // Nothing was given up on: the session was never deleted.
+    expect(gw.calls.abandon).toBe(0);
+  });
+
+  it('asks for completion again after a 502 and returns the stored result', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16, uri: `ar://${'B'.repeat(43)}` });
+    const original = gw.fetchMock.getMockImplementation()!;
+    let completes = 0;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (requestPath(url).endsWith('/complete')) {
+        completes++;
+        if (completes === 1) return problemResponse('bad-gateway', 502);
+      }
+      return original(url, init);
+    });
+    const client = makeClient(gw.fetchMock);
+
+    const result = await client.poe.uploadResumable({
+      source: new Uint8Array(40).fill(0x31),
+      threshold: 16,
+      chunkBytes: 16,
+    });
+
+    expect(result.uri).toBe(`ar://${'B'.repeat(43)}`);
+    expect(completes).toBe(2);
+    // The completion carries no idempotency key the caller did not give.
+    const completeCalls = gw.fetchMock.mock.calls.filter(([url]) =>
+      requestPath(url as string).endsWith('/complete'),
+    );
+    for (const [, init] of completeCalls) {
+      expect(((init as RequestInit).headers as Headers).has('idempotency-key')).toBe(false);
+    }
+    expect(gw.calls.abandon).toBe(0);
+  });
+
+  it('forwards the caller idempotency key on the completion, on every try', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    const keys: Array<string | null> = [];
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (requestPath(url).endsWith('/complete')) {
+        keys.push((init!.headers as Headers).get('idempotency-key'));
+        if (keys.length === 1) return problemResponse('service-unavailable', 503);
+      }
+      return original(url, init);
+    });
+
+    await makeClient(gw.fetchMock).poe.uploadResumable({
+      source: new Uint8Array(40).fill(0x32),
+      threshold: 16,
+      chunkBytes: 16,
+      idempotencyKey: 'caller-key-1',
+    });
+
+    expect(keys).toEqual(['caller-key-1', 'caller-key-1']);
+  });
+});
+
+describe('uploadResumable — retries used up keep the session', () => {
+  it('a chunk that keeps failing leaves the session on the gateway and names it', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    let failingPuts = 0;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (requestPath(url).endsWith('/chunks/1')) {
+        failingPuts++;
+        return problemResponse('service-unavailable', 503);
+      }
+      return original(url, init);
+    });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x41),
+        threshold: 16,
+        chunkBytes: 16,
+        parallelism: 1,
+        maxRetries: 1,
+      }),
+    );
+
+    expect(error).toBeInstanceOf(ResumableUploadError);
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001' });
+    // The failure that used up the retries rides along as the cause.
+    expect((error as Error).cause).toMatchObject({ httpStatus: 503 });
+    // One try plus one retry, then the driver stopped: no later chunk, no delete.
+    expect(failingPuts).toBe(2);
+    expect(gw.calls.put).toBe(1);
+    expect(gw.calls.complete).toBe(0);
+    expect(gw.calls.abandon).toBe(0);
+  });
+
+  it('a completion that keeps failing leaves the fully uploaded session in place', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    let completes = 0;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (requestPath(url).endsWith('/complete')) {
+        completes++;
+        return problemResponse('bad-gateway', 502);
+      }
+      return original(url, init);
+    });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x42),
+        threshold: 16,
+        chunkBytes: 16,
+        maxRetries: 1,
+      }),
+    );
+
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001' });
+    expect((error as Error).cause).toMatchObject({ httpStatus: 502 });
+    expect(completes).toBe(2);
+    // Every chunk is stored and stays stored.
+    expect(gw.calls.put).toBe(3);
+    expect(gw.calls.abandon).toBe(0);
+  });
+
+  it('a time limit reached on every try is reported as the cause', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (requestPath(url).includes('/chunks/')) return new Promise<Response>(() => undefined);
+      return original(url, init);
+    });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock, { requestMs: 30 }).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x43),
+        threshold: 16,
+        chunkBytes: 16,
+        parallelism: 1,
+        maxRetries: 0,
+      }),
+    );
+
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001' });
+    expect((error as Error).cause).toBeInstanceOf(RequestTimeoutError);
+    expect(gw.calls.abandon).toBe(0);
+  });
+
+  it('a source that cannot be read leaves the session in place', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const bytes = new Uint8Array(40).fill(0x44);
+    const readError = new Error('disk went away');
+    const source = {
+      size: bytes.byteLength,
+      slice(start: number, end: number): Uint8Array {
+        if (start >= 16) throw readError;
+        return bytes.subarray(start, end);
+      },
+      stream(): AsyncIterable<Uint8Array> {
+        return (async function* () {
+          yield bytes;
+        })();
+      },
+    };
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source,
+        threshold: 16,
+        chunkBytes: 16,
+        parallelism: 1,
+      }),
+    );
+
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001' });
+    expect((error as Error).cause).toBe(readError);
+    expect(gw.calls.put).toBe(1);
+    expect(gw.calls.abandon).toBe(0);
+  });
+});
+
+describe('uploadResumable — one failing lane stops the others', () => {
+  it('sends no further chunk and reports no further progress after a refusal', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    const putIndices: number[] = [];
+    let releaseSlowChunk: (() => void) | undefined;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      const match = requestPath(url).match(/\/chunks\/(\d+)$/);
+      if (match) {
+        const index = Number(match[1]);
+        putIndices.push(index);
+        // Chunk 0 is in flight (and would succeed) while chunk 1 is refused.
+        if (index === 0) {
+          await new Promise<void>((resolve) => {
+            releaseSlowChunk = resolve;
+          });
+        }
+        if (index === 1) return problemResponse('chunk-digest-mismatch', 400);
+      }
+      return original(url, init);
+    });
+
+    let progressCalls = 0;
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        // Six chunks across two lanes.
+        source: new Uint8Array(96).fill(0x51),
+        threshold: 16,
+        chunkBytes: 16,
+        parallelism: 2,
+        onProgress: () => {
+          progressCalls++;
+        },
+      }),
+    );
+    expect(error).toMatchObject({ code: 'chunk-digest-mismatch', httpStatus: 400 });
+
+    // Let the chunk that was in flight finish on the gateway side, and give
+    // any lane that was still running time to show itself.
+    releaseSlowChunk?.();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect([...putIndices].sort()).toEqual([0, 1]);
+    expect(progressCalls).toBe(0);
   });
 });
 
@@ -1084,17 +1380,17 @@ describe('uploadResumable — early session id', () => {
   });
 });
 
-describe('uploadResumable — a failure after the session exists abandons it', () => {
-  it('on abort during chunk upload, DELETEs the session and rejects', async () => {
+describe('uploadResumable — a session is deleted only when it is of no further use', () => {
+  it('on cancel during chunk upload, DELETEs the session and rejects with the abort reason', async () => {
     const ac = new AbortController();
+    const reason = new Error('the user closed the tab');
     const gw = makeFakeGateway({ chunkBytes: 16, uri: `ar://${'A'.repeat(43)}` });
     const original = gw.fetchMock.getMockImplementation()!;
-    // Abort once the first chunk PUT is in flight.
+    // Cancel once the first chunk PUT is in flight.
     gw.fetchMock.mockImplementation(async (url, init) => {
-      const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
-      if (path.includes('/chunks/')) {
-        ac.abort();
-        throw new ResumableUploadError('ABORTED', 'upload aborted');
+      if (requestPath(url).includes('/chunks/')) {
+        ac.abort(reason);
+        return new Promise<Response>(() => undefined);
       }
       return original(url, init);
     });
@@ -1109,55 +1405,106 @@ describe('uploadResumable — a failure after the session exists abandons it', (
         parallelism: 1,
         signal: ac.signal,
       }),
-    ).rejects.toBeDefined();
+    ).rejects.toBe(reason);
 
-    // The session was created, then abandoned (DELETE) exactly once on abort.
+    // The session was created, then deleted exactly once on cancel.
     expect(gw.calls.create).toBe(1);
     expect(gw.calls.abandon).toBe(1);
   });
 
-  it('surfaces a SESSION_FAILED naming the session id when the abandon itself fails', async () => {
+  it('a cancel without a reason of its own rejects with the ABORTED code', async () => {
     const ac = new AbortController();
     const gw = makeFakeGateway({ chunkBytes: 16 });
     const original = gw.fetchMock.getMockImplementation()!;
     gw.fetchMock.mockImplementation(async (url, init) => {
-      const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
-      const method = (init?.method ?? 'GET').toUpperCase();
-      // The abandon DELETE fails with a 500 (not a 404/410), so it is NOT
-      // idempotent-OK and must surface to the caller with the session id.
-      if (path.match(/\/sessions\/([^/]+)$/) && method === 'DELETE') {
-        return problemResponse('internal-error', 500);
-      }
-      if (path.includes('/chunks/')) {
-        ac.abort();
-        throw new ResumableUploadError('ABORTED', 'upload aborted');
+      if (requestPath(url).includes('/chunks/')) {
+        ac.abort('stop');
+        return new Promise<Response>(() => undefined);
       }
       return original(url, init);
     });
-    const client = makeClient(gw.fetchMock);
 
-    const file = new Uint8Array(40).fill(0x88);
-    await expect(
-      client.poe.uploadResumable({
-        source: file,
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x78),
         threshold: 16,
         chunkBytes: 16,
         parallelism: 1,
         signal: ac.signal,
       }),
-    ).rejects.toMatchObject({
-      code: 'SESSION_FAILED',
-      message: expect.stringContaining('sess-0001'),
-    });
+    );
+
+    expect(error).toBeInstanceOf(ResumableUploadError);
+    expect(error).toMatchObject({ code: 'ABORTED' });
+    expect(gw.calls.abandon).toBe(1);
   });
 
-  it('abandons the session and rethrows the original error when onSessionCreated throws', async () => {
+  it('a DELETE that fails does not replace the cancel', async () => {
+    const ac = new AbortController();
+    const reason = new Error('cancelled by the caller');
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    let deletes = 0;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      const path = requestPath(url);
+      if (path.match(/\/sessions\/([^/]+)$/) && requestMethod(init) === 'DELETE') {
+        deletes++;
+        return problemResponse('internal-error', 500);
+      }
+      if (path.includes('/chunks/')) {
+        ac.abort(reason);
+        return new Promise<Response>(() => undefined);
+      }
+      return original(url, init);
+    });
+
+    await expect(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x88),
+        threshold: 16,
+        chunkBytes: 16,
+        parallelism: 1,
+        signal: ac.signal,
+      }),
+    ).rejects.toBe(reason);
+    expect(deletes).toBe(1);
+  });
+
+  it('a DELETE that fails does not replace the refusal that caused it', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    let deletes = 0;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      const path = requestPath(url);
+      if (path.match(/\/sessions\/([^/]+)$/) && requestMethod(init) === 'DELETE') {
+        deletes++;
+        throw new TypeError('fetch failed');
+      }
+      // The assembled bytes do not hash to what the session declared.
+      if (path.endsWith('/complete')) return problemResponse('sha256-mismatch', 400);
+      return original(url, init);
+    });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x89),
+        threshold: 16,
+        chunkBytes: 16,
+      }),
+    );
+
+    expect(error).toBeInstanceOf(Label309HttpError);
+    expect(error).toMatchObject({ code: 'sha256-mismatch', httpStatus: 400 });
+    expect(deletes).toBe(1);
+  });
+
+  it('keeps the session when onSessionCreated throws, and names it', async () => {
     const gw = makeFakeGateway({ chunkBytes: 16 });
     const client = makeClient(gw.fetchMock);
 
     const callbackError = new Error('caller persistence failed');
     const file = new Uint8Array(40).fill(0x99);
-    await expect(
+    const error = await rejection(
       client.poe.uploadResumable({
         source: file,
         threshold: 16,
@@ -1166,23 +1513,71 @@ describe('uploadResumable — a failure after the session exists abandons it', (
           throw callbackError;
         },
       }),
-    ).rejects.toBe(callbackError);
+    );
 
-    // The session was created, then abandoned (DELETE) — a throwing callback must
-    // not leak the freshly-created session. No chunk was PUT (the throw preempts
-    // the upload).
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001' });
+    expect((error as Error).cause).toBe(callbackError);
+    // The session exists and nothing was sent into it; it is not deleted, so
+    // the caller can still continue it.
     expect(gw.calls.create).toBe(1);
     expect(gw.calls.put).toBe(0);
-    expect(gw.calls.abandon).toBe(1);
+    expect(gw.calls.abandon).toBe(0);
   });
 
-  it('abandons the session and rethrows the original error when onProgress throws', async () => {
+  it('keeps the session when onSessionCreated passes on a refusal of another request', async () => {
+    // A caller may save the id through this very client. What the gateway says
+    // about that request says nothing about the upload.
+    const elsewhere = await rejection(
+      makeClient(vi.fn(async () => problemResponse('not-found', 404))).poe.uploadResumable({
+        source: new Uint8Array(40),
+        threshold: 16,
+      }),
+    );
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x97),
+        threshold: 16,
+        chunkBytes: 16,
+        onSessionCreated: () => Promise.reject(elsewhere),
+      }),
+    );
+
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001', cause: elsewhere });
+    expect(gw.calls.put).toBe(0);
+    expect(gw.calls.abandon).toBe(0);
+  });
+
+  it('waits for onSessionCreated before it sends a byte, and stops when it rejects', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const client = makeClient(gw.fetchMock);
+    const file = new Uint8Array(40).fill(0x98);
+    const upload = (onSessionCreated: () => Promise<void>) =>
+      client.poe.uploadResumable({ source: file, threshold: 16, chunkBytes: 16, onSessionCreated });
+
+    let sentWhileSaving = -1;
+    await upload(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      sentWhileSaving = gw.calls.put;
+    });
+    expect(sentWhileSaving).toBe(0);
+
+    const notSaved = new Error('the disk is full');
+    const putsBefore = gw.calls.put;
+    const error = await rejection(upload(() => Promise.reject(notSaved)));
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001' });
+    expect((error as Error).cause).toBe(notSaved);
+    expect(gw.calls.put).toBe(putsBefore);
+  });
+
+  it('keeps the session when onProgress throws, and stops sending', async () => {
     const gw = makeFakeGateway({ chunkBytes: 16 });
     const client = makeClient(gw.fetchMock);
 
     const callbackError = new Error('progress sink failed');
     const file = new Uint8Array(40).fill(0xaa);
-    await expect(
+    const error = await rejection(
       client.poe.uploadResumable({
         source: file,
         threshold: 16,
@@ -1192,43 +1587,619 @@ describe('uploadResumable — a failure after the session exists abandons it', (
           throw callbackError;
         },
       }),
-    ).rejects.toBe(callbackError);
+    );
 
-    // A throwing onProgress (fired after the first chunk lands) abandons the
-    // session rather than leaving it dangling — the catch is not gated on abort.
-    expect(gw.calls.create).toBe(1);
-    expect(gw.calls.abandon).toBe(1);
+    expect(error).toMatchObject({ code: 'INTERRUPTED', sessionId: 'sess-0001' });
+    expect((error as Error).cause).toBe(callbackError);
+    // The first stored chunk fired the callback; nothing followed it.
+    expect(gw.calls.put).toBe(1);
+    expect(gw.calls.abandon).toBe(0);
   });
+});
 
-  it('surfaces SESSION_FAILED naming the session id when a throwing callback then fails to abandon', async () => {
+describe('uploadResumable: a refusal that is not about the session keeps it', () => {
+  // A wrong key, an empty balance, a missing scope or an idempotency key that
+  // was used before say something about the request, nothing about the bytes
+  // the session holds. The session must outlive them, so that putting the
+  // request right is all it takes to finish.
+  const ACCOUNT_REFUSALS: ReadonlyArray<[number, string]> = [
+    [401, 'unauthorized'],
+    [402, 'insufficient-funds'],
+    [403, 'insufficient-scope'],
+    [409, 'idempotency-key-conflict'],
+  ];
+
+  /** A gateway that answers the matching requests with a refusal until `account.ok` is set. */
+  function gatewayRefusing(
+    matches: (path: string, method: string) => boolean,
+    status: number,
+    code: string,
+  ) {
     const gw = makeFakeGateway({ chunkBytes: 16 });
     const original = gw.fetchMock.getMockImplementation()!;
+    const account = { ok: false };
+    let refused = 0;
     gw.fetchMock.mockImplementation(async (url, init) => {
-      const path = new URL(typeof url === 'string' ? url : url.toString()).pathname;
-      const method = (init?.method ?? 'GET').toUpperCase();
-      // The abandon DELETE fails with a 500, so the leaked session must surface
-      // to the caller with its id — even when the trigger was a throwing callback.
-      if (path.match(/\/sessions\/([^/]+)$/) && method === 'DELETE') {
-        return problemResponse('internal-error', 500);
+      if (!account.ok && matches(requestPath(url), requestMethod(init))) {
+        refused++;
+        return problemResponse(code, status);
       }
       return original(url, init);
     });
-    const client = makeClient(gw.fetchMock);
+    return { gw, account, refusals: (): number => refused };
+  }
 
-    const file = new Uint8Array(40).fill(0xbb);
-    await expect(
+  it.each(ACCOUNT_REFUSALS)(
+    'a %i on a chunk is raised once as the typed error, and the session finishes after the account is put right',
+    async (status, code) => {
+      const { gw, account, refusals } = gatewayRefusing(
+        (path) => path.endsWith('/chunks/1'),
+        status,
+        code,
+      );
+      const client = makeClient(gw.fetchMock);
+      const file = new Uint8Array(40).fill(0x71);
+      let sessionId: string | undefined;
+
+      const error = await rejection(
+        client.poe.uploadResumable({
+          source: file,
+          threshold: 16,
+          chunkBytes: 16,
+          parallelism: 1,
+          maxRetries: 3,
+          onSessionCreated: (id) => {
+            sessionId = id;
+          },
+        }),
+      );
+
+      // The gateway's own verdict, unwrapped and not asked for twice.
+      expect(error).toBeInstanceOf(Label309HttpError);
+      expect(error).toMatchObject({ httpStatus: status, code });
+      expect(refusals()).toBe(1);
+      // Chunk 0 is stored and stays stored: nothing was deleted.
+      expect(gw.calls.put).toBe(1);
+      expect(gw.calls.abandon).toBe(0);
+      expect(gw.calls.complete).toBe(0);
+      expect(sessionLeftBy(error)).toBe(sessionId);
+
+      account.ok = true;
+      const result = await client.poe.uploadResumable({
+        source: file,
+        threshold: 16,
+        chunkBytes: 16,
+        sessionId: sessionId!,
+      });
+
+      // Only the two chunks that were still missing went up; no second session.
+      expect(gw.calls.put).toBe(3);
+      expect(gw.calls.create).toBe(1);
+      expect(result.uri).toBe(`ar://${'C'.repeat(43)}`);
+    },
+  );
+
+  it.each(ACCOUNT_REFUSALS)(
+    'a %i on completion leaves the fully uploaded session, which then completes without a chunk',
+    async (status, code) => {
+      const { gw, account, refusals } = gatewayRefusing(
+        (path) => path.endsWith('/complete'),
+        status,
+        code,
+      );
+      const client = makeClient(gw.fetchMock);
+      const file = new Uint8Array(40).fill(0x72);
+      let sessionId: string | undefined;
+
+      const error = await rejection(
+        client.poe.uploadResumable({
+          source: file,
+          threshold: 16,
+          chunkBytes: 16,
+          maxRetries: 3,
+          onSessionCreated: (id) => {
+            sessionId = id;
+          },
+        }),
+      );
+
+      expect(error).toBeInstanceOf(Label309HttpError);
+      expect(error).toMatchObject({ httpStatus: status, code });
+      if (status === 402) expect(error).toBeInstanceOf(InsufficientFundsError);
+      expect(refusals()).toBe(1);
+      expect(gw.calls.put).toBe(3);
+      expect(gw.calls.abandon).toBe(0);
+      expect(sessionLeftBy(error)).toBe(sessionId);
+
+      account.ok = true;
+      const result = await client.poe.uploadResumable({
+        source: file,
+        threshold: 16,
+        chunkBytes: 16,
+        sessionId: sessionId!,
+      });
+
+      // Nothing is uploaded again: one status read, one completion.
+      expect(gw.calls.put).toBe(3);
+      expect(gw.calls.create).toBe(1);
+      expect(result.uri).toBe(`ar://${'C'.repeat(43)}`);
+    },
+  );
+
+  it.each(ACCOUNT_REFUSALS)(
+    'a %i while following the stored attempt leaves the session',
+    async (status, code) => {
+      const gw = makeFakeGateway({
+        chunkBytes: 16,
+        acceptedComplete: { attemptId: 'att-acct', finalUri: `ar://${'F'.repeat(43)}` },
+      });
+      const original = gw.fetchMock.getMockImplementation()!;
+      gw.fetchMock.mockImplementation(async (url, init) => {
+        if (requestPath(url).includes('/uploads/attempts/')) return problemResponse(code, status);
+        return original(url, init);
+      });
+
+      const error = await rejection(
+        makeClient(gw.fetchMock).poe.uploadResumable({
+          source: new Uint8Array(40).fill(0x73),
+          threshold: 16,
+          chunkBytes: 16,
+        }),
+      );
+
+      expect(error).toMatchObject({ httpStatus: status, code });
+      expect(gw.calls.abandon).toBe(0);
+      expect(sessionLeftBy(error)).toBe('sess-0001');
+    },
+  );
+
+  it.each(ACCOUNT_REFUSALS)(
+    'a %i on the status read of a resume sends nothing and deletes nothing',
+    async (status, code) => {
+      const { gw, refusals } = gatewayRefusing(
+        (path, method) => /\/sessions\/[^/]+$/.test(path) && method === 'GET',
+        status,
+        code,
+      );
+
+      const error = await rejection(
+        makeClient(gw.fetchMock).poe.uploadResumable({
+          source: new Uint8Array(40).fill(0x74),
+          threshold: 16,
+          chunkBytes: 16,
+          sessionId: 'sess-0001',
+          maxRetries: 3,
+        }),
+      );
+
+      expect(error).toMatchObject({ httpStatus: status, code });
+      expect(refusals()).toBe(1);
+      expect(gw.fetchMock).toHaveBeenCalledTimes(1);
+      expect(gw.calls.abandon).toBe(0);
+      expect(sessionLeftBy(error)).toBe('sess-0001');
+    },
+  );
+
+  it('an attempt the gateway does not know says nothing against the session', async () => {
+    const gw = makeFakeGateway({
+      chunkBytes: 16,
+      acceptedComplete: { attemptId: 'att-lost', finalUri: `ar://${'F'.repeat(43)}` },
+    });
+    const original = gw.fetchMock.getMockImplementation()!;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (requestPath(url).includes('/uploads/attempts/')) return problemResponse('not-found', 404);
+      return original(url, init);
+    });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x76),
+        threshold: 16,
+        chunkBytes: 16,
+      }),
+    );
+
+    expect(error).toMatchObject({ httpStatus: 404, code: 'not-found' });
+    expect(gw.calls.abandon).toBe(0);
+    expect(sessionLeftBy(error)).toBe('sess-0001');
+  });
+
+  it('a 404 that is not the gateway speaking is not taken for the end of the session', async () => {
+    const { gw } = gatewayRefusing((path) => path.endsWith('/chunks/1'), 404, 'not-found');
+    const original = gw.fetchMock.getMockImplementation()!;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (requestPath(url).endsWith('/chunks/1')) {
+        return new Response('<html>no such page</html>', { status: 404 });
+      }
+      return original(url, init);
+    });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x77),
+        threshold: 16,
+        chunkBytes: 16,
+        parallelism: 1,
+      }),
+    );
+
+    expect(error).toMatchObject({ httpStatus: 404 });
+    expect(gw.calls.abandon).toBe(0);
+    expect(sessionLeftBy(error)).toBe('sess-0001');
+  });
+
+  // The answers with which the gateway says the session itself is over.
+  it.each([
+    [400, 'sha256-mismatch'],
+    [422, 'storage-rejected'],
+    [410, 'session-expired'],
+    [404, 'not-found'],
+  ])('a %i %s deletes the session and leaves none to continue', async (status, code) => {
+    const { gw } = gatewayRefusing((path) => path.endsWith('/complete'), status, code);
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: new Uint8Array(40).fill(0x75),
+        threshold: 16,
+        chunkBytes: 16,
+      }),
+    );
+
+    expect(error).toMatchObject({ httpStatus: status, code });
+    expect(gw.calls.abandon).toBe(1);
+    expect(sessionLeftBy(error)).toBeUndefined();
+  });
+});
+
+describe('uploadResumable: a resume checks the digest the caller knows', () => {
+  const file = new Uint8Array(40).fill(0x5a);
+  const fileSha256 = bytesToHex(nobleSha256(file));
+
+  /** Open a session for `file` with one chunk stored, as an interrupted upload leaves it. */
+  async function interruptedSession() {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const original = gw.fetchMock.getMockImplementation()!;
+    let broken = true;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (broken && requestPath(url).endsWith('/chunks/1')) throw new TypeError('fetch failed');
+      return original(url, init);
+    });
+    const client = makeClient(gw.fetchMock);
+    const error = await rejection(
       client.poe.uploadResumable({
         source: file,
         threshold: 16,
         chunkBytes: 16,
-        onSessionCreated: () => {
-          throw new Error('caller persistence failed');
-        },
+        parallelism: 1,
+        maxRetries: 0,
       }),
-    ).rejects.toMatchObject({
-      code: 'SESSION_FAILED',
-      message: expect.stringContaining('sess-0001'),
+    );
+    broken = false;
+    return { gw, client, sessionId: sessionLeftBy(error)! };
+  }
+
+  it('refuses a session of other content of the same size before anything is sent', async () => {
+    const { gw, client, sessionId } = await interruptedSession();
+    const before = { ...gw.calls };
+    const other = new Uint8Array(40).fill(0x5b);
+
+    const error = await rejection(
+      client.poe.uploadResumable({
+        source: other,
+        threshold: 16,
+        chunkBytes: 16,
+        sessionId,
+        expectedSha256: bytesToHex(nobleSha256(other)),
+      }),
+    );
+
+    expect(error).toBeInstanceOf(ResumableUploadError);
+    expect(error).toMatchObject({ code: 'SOURCE_MISMATCH', sessionId });
+    // One status read; no chunk, no completion, no delete.
+    expect(gw.calls).toEqual({ ...before, status: before.status + 1 });
+  });
+
+  it('continues the session when the digest is the one it was created for', async () => {
+    const { gw, client, sessionId } = await interruptedSession();
+
+    const result = await client.poe.uploadResumable({
+      source: file,
+      threshold: 16,
+      chunkBytes: 16,
+      sessionId,
+      expectedSha256: fileSha256.toUpperCase(),
     });
+
+    expect(result.sha256).toBe(fileSha256);
+    expect(gw.calls.create).toBe(1);
+    expect(gw.assembled()).toEqual(file);
+  });
+});
+
+describe('uploadResumable: a new upload checks the digest the caller knows', () => {
+  const file = new Uint8Array(40).fill(0x5a);
+  const edited = new Uint8Array(40).fill(0x5b);
+  const fileSha256 = bytesToHex(nobleSha256(file));
+
+  it.each([
+    { path: 'one request', threshold: 64 },
+    { path: 'a session', threshold: 16 },
+  ])('refuses a file that changed since, before any request ($path)', async ({ threshold }) => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({
+        source: edited,
+        threshold,
+        chunkBytes: 16,
+        expectedSha256: fileSha256,
+      }),
+    );
+
+    expect(error).toBeInstanceOf(ResumableUploadError);
+    expect(error).toMatchObject({ code: 'SOURCE_MISMATCH' });
+    expect(sessionLeftBy(error)).toBeUndefined();
+    expect(gw.fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('uploads the file the digest names, in either letter case', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+
+    const result = await makeClient(gw.fetchMock).poe.uploadResumable({
+      source: file,
+      threshold: 16,
+      chunkBytes: 16,
+      expectedSha256: fileSha256.toUpperCase(),
+    });
+
+    expect(result.sha256).toBe(fileSha256);
+    expect(gw.assembled()).toEqual(file);
+  });
+});
+
+describe('uploadResumable: a repeated request sends the bytes of the first attempt', () => {
+  it('a single-request upload repeated after a 503 carries the original bytes', async () => {
+    const buffer = new Uint8Array(8).fill(0xa1);
+    const original = buffer.slice();
+    const sent: Uint8Array[] = [];
+    const fetchMock = vi.fn(async (_url: string | URL, init?: RequestInit): Promise<Response> => {
+      const part = (init!.body as FormData).get('file_0') as Blob;
+      sent.push(new Uint8Array(await part.arrayBuffer()));
+      if (sent.length === 1) {
+        // The caller reuses its buffer while the first attempt is failing.
+        buffer.fill(0xb2);
+        return problemResponse('service-unavailable', 503);
+      }
+      return jsonResponse({
+        uploads: [
+          { idx: 0, ok: true, uri: `ar://${'S'.repeat(43)}`, ...(await uploadedFile(init)) },
+        ],
+      });
+    });
+
+    await makeClient(fetchMock).poe.uploadResumable({ source: buffer, threshold: 64 });
+
+    expect(sent).toEqual([original, original]);
+  });
+
+  it('a chunk repeated after a 503 carries the bytes its digest was computed over', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16 });
+    const inner = gw.fetchMock.getMockImplementation()!;
+    const buffer = new Uint8Array(40).fill(0xc3);
+    const original = buffer.slice();
+    let failed = false;
+    gw.fetchMock.mockImplementation(async (url, init) => {
+      if (!failed && requestPath(url).endsWith('/chunks/2')) {
+        failed = true;
+        buffer.fill(0xd4, 32);
+        return problemResponse('service-unavailable', 503);
+      }
+      return inner(url, init);
+    });
+
+    const result = await makeClient(gw.fetchMock).poe.uploadResumable({
+      source: buffer,
+      threshold: 16,
+      chunkBytes: 16,
+      parallelism: 1,
+    });
+
+    // The gateway checked every chunk against its digest header and the whole
+    // file against the declared digest: both passed with the original bytes.
+    expect(gw.assembled()).toEqual(original);
+    expect(result.sha256).toBe(bytesToHex(nobleSha256(original)));
+  });
+});
+
+describe('uploadResumable: the charge the gateway names', () => {
+  const stored = (extra: Record<string, unknown>) =>
+    vi.fn(async (_url: string | URL, init?: RequestInit): Promise<Response> =>
+      jsonResponse({
+        uploads: [
+          {
+            idx: 0,
+            ok: true,
+            uri: `ar://${'S'.repeat(43)}`,
+            ...(await uploadedFile(init)),
+            ...extra,
+          },
+        ],
+      }),
+    );
+  const small = { source: new Uint8Array(8), threshold: 64 };
+
+  it('is carried in the result of a single-request upload', async () => {
+    const result = await makeClient(stored({ charged_usd_micros: 77 })).poe.uploadResumable(small);
+    expect(result.chargedUsdMicros).toBe(77);
+  });
+
+  it('is absent when the answer names none, or not as a whole number', async () => {
+    const unnamed = await makeClient(stored({})).poe.uploadResumable(small);
+    const text = await makeClient(stored({ charged_usd_micros: '77' })).poe.uploadResumable(small);
+    expect('chargedUsdMicros' in unnamed).toBe(false);
+    expect('chargedUsdMicros' in text).toBe(false);
+  });
+
+  it('is carried from a session completion', async () => {
+    const gw = makeFakeGateway({ chunkBytes: 16, completeCharged: 4100 });
+
+    const result = await makeClient(gw.fetchMock).poe.uploadResumable({
+      source: new Uint8Array(40).fill(1),
+      threshold: 16,
+      chunkBytes: 16,
+    });
+
+    expect(result.chargedUsdMicros).toBe(4100);
+  });
+});
+
+describe('uploadResumable — a small file in one request', () => {
+  const small = new Uint8Array(8).fill(0xab);
+  const STORED = {
+    idx: 0,
+    ok: true,
+    uri: `ar://${'S'.repeat(43)}`,
+    sha256: bytesToHex(nobleSha256(small)),
+    bytes: 8,
+  };
+
+  /** A gateway whose `/poe/uploads` answers come from the given list, in order. */
+  function scriptedUploads(answers: ReadonlyArray<() => Response | Promise<Response>>) {
+    const uploadHeaders: Headers[] = [];
+    const attemptPolls: string[] = [];
+    const attemptStates: unknown[] = [];
+    const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit): Promise<Response> => {
+      const path = requestPath(url);
+      const method = requestMethod(init);
+      if (path.endsWith('/poe/uploads') && method === 'POST') {
+        const answer = answers[uploadHeaders.length];
+        uploadHeaders.push(init!.headers as Headers);
+        if (answer === undefined) throw new Error('more uploads than scripted');
+        return answer();
+      }
+      const attempt = path.match(/\/uploads\/attempts\/([^/]+)$/);
+      if (attempt && method === 'GET') {
+        attemptPolls.push(attempt[1]!);
+        const state = attemptStates.shift();
+        if (state === undefined) throw new Error('more attempt polls than scripted');
+        return jsonResponse(state);
+      }
+      throw new Error(`unexpected ${method} ${path}`);
+    });
+    return { fetchMock, uploadHeaders, attemptPolls, attemptStates };
+  }
+
+  const refused = (code: string) => (): Response =>
+    jsonResponse({ uploads: [{ idx: 0, ok: false, error: { code, detail: code } }] });
+
+  it('repeats the upload when the storage backend was momentarily unavailable', async () => {
+    const gw = scriptedUploads([
+      refused('service-unavailable'),
+      () => jsonResponse({ uploads: [STORED] }),
+    ]);
+
+    const result = await makeClient(gw.fetchMock).poe.uploadResumable({
+      source: small,
+      threshold: 64,
+    });
+
+    expect(result).toMatchObject({ uri: STORED.uri, sha256: STORED.sha256, mode: 'single-shot' });
+    // Two requests, and neither carries an idempotency key the caller never gave.
+    expect(gw.uploadHeaders).toHaveLength(2);
+    for (const headers of gw.uploadHeaders) expect(headers.has('idempotency-key')).toBe(false);
+  });
+
+  it('does not repeat an upload the gateway refused for a lasting reason', async () => {
+    const gw = scriptedUploads([refused('content-rejected')]);
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({ source: small, threshold: 64 }),
+    );
+
+    expect(error).toBeInstanceOf(PartialUploadError);
+    expect((error as PartialUploadError).failed).toEqual([
+      { idx: 0, ok: false, error: { code: 'content-rejected', detail: 'content-rejected' } },
+    ]);
+    expect(gw.uploadHeaders).toHaveLength(1);
+  });
+
+  it('gives up after the retries are used and reports the refusal', async () => {
+    const gw = scriptedUploads([refused('service-unavailable'), refused('service-unavailable')]);
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({ source: small, threshold: 64, maxRetries: 1 }),
+    );
+
+    expect(error).toBeInstanceOf(PartialUploadError);
+    expect(gw.uploadHeaders).toHaveLength(2);
+  });
+
+  it('forwards a caller idempotency key unchanged', async () => {
+    const gw = scriptedUploads([() => jsonResponse({ uploads: [STORED] })]);
+
+    await makeClient(gw.fetchMock).poe.uploadResumable({
+      source: small,
+      threshold: 64,
+      idempotencyKey: 'caller-key-7',
+    });
+
+    expect(gw.uploadHeaders[0]!.get('idempotency-key')).toBe('caller-key-7');
+  });
+
+  it('follows an accepted upload through reserved to committed', async () => {
+    const gw = scriptedUploads([
+      () => jsonResponse({ uploads: [{ idx: 0, accepted: true, attempt_id: 'att-small' }] }),
+    ]);
+    const attempt = {
+      attempt_id: 'att-small',
+      sha256: STORED.sha256,
+      bytes: 8,
+      backend: 'arweave',
+    };
+    gw.attemptStates.push(
+      { ...attempt, state: 'reserved' },
+      { ...attempt, state: 'committed', uri: `ar://${'K'.repeat(43)}`, charged_usd_micros: 5 },
+    );
+
+    const result = await makeClient(gw.fetchMock).poe.uploadResumable({
+      source: small,
+      threshold: 64,
+    });
+
+    expect(result).toEqual({
+      uri: `ar://${'K'.repeat(43)}`,
+      sha256: STORED.sha256,
+      bytes: 8,
+      deduplicated: false,
+      chargedUsdMicros: 5,
+      mode: 'single-shot',
+    });
+    expect(gw.attemptPolls).toEqual(['att-small', 'att-small']);
+    // The upload itself was sent once; following it is a read.
+    expect(gw.uploadHeaders).toHaveLength(1);
+  });
+
+  it('fails with the attempt id when an accepted upload is released', async () => {
+    const gw = scriptedUploads([
+      () => jsonResponse({ uploads: [{ idx: 0, accepted: true, attempt_id: 'att-gone' }] }),
+    ]);
+    gw.attemptStates.push({
+      attempt_id: 'att-gone',
+      state: 'released',
+      sha256: '22'.repeat(32),
+      bytes: 8,
+      backend: 'arweave',
+      reason: 'provider_rejected',
+    });
+
+    const error = await rejection(
+      makeClient(gw.fetchMock).poe.uploadResumable({ source: small, threshold: 64 }),
+    );
+
+    expect(error).toBeInstanceOf(ResumableUploadError);
+    expect(error).toMatchObject({ code: 'ATTEMPT_FAILED', attemptId: 'att-gone' });
+    // There never was a session to continue.
+    expect((error as ResumableUploadError).sessionId).toBeUndefined();
   });
 });
 

@@ -13,9 +13,12 @@ export interface Label309ClientConfig {
   /**
    * Bearer credential, forwarded verbatim as `Authorization: Bearer <apiKey>`.
    *
-   * Treated as an OPAQUE token: the SDK never parses, validates, or infers
-   * anything from it, since each Label 309 gateway issues keys in its own format.
-   * Omit for anonymous read-only usage.
+   * Treated as an OPAQUE token: the SDK never parses it or infers anything
+   * from it, since each Label 309 gateway issues keys in its own format. The
+   * one thing it must be is a value a request header can carry: visible ASCII
+   * only. A key with a space, a line break or any other character throws
+   * `InvalidClientConfigError` from the constructor, in a message that does
+   * not contain the key. Omit for anonymous read-only usage.
    */
   readonly apiKey?: string;
   /**
@@ -32,6 +35,37 @@ export interface Label309ClientConfig {
   readonly baseUrl: string;
   /** Optional custom fetch (defaults to `globalThis.fetch`). */
   readonly fetch?: FetchImpl;
+  /**
+   * Time limits, in milliseconds. Each request must finish, body included,
+   * within its limit or it fails with `RequestTimeoutError`; the client keeps
+   * the time itself, so the limits hold for any `fetch` passed above. Omitted
+   * members keep their defaults. A value that is not a positive whole number
+   * throws `InvalidClientConfigError` from the constructor.
+   */
+  readonly timeouts?: Partial<ClientTimeouts>;
+}
+
+/**
+ * The two base time limits every request limit is derived from.
+ *
+ * | request                         | limit                                          |
+ * | ------------------------------- | ---------------------------------------------- |
+ * | any call not listed below       | `requestMs`                                    |
+ * | one chunk of a chunked upload   | `requestMs` + 1 s per 64 KiB of the chunk      |
+ * | a single-shot upload            | `uploadMs` + 1 s per 64 KiB of the files       |
+ * | completing a chunked upload     | `uploadMs` + 1 s per 32 MiB of the whole file  |
+ *
+ * The status stream behind `poe.wait()` has no total limit; it is bounded by
+ * the wait's own deadline and reconnects after 90 seconds of silence.
+ */
+export interface ClientTimeouts {
+  /** Limit of an ordinary request. Default 60 000. */
+  readonly requestMs: number;
+  /**
+   * Base limit of a request during which the gateway stores bytes before it
+   * answers. Default 330 000.
+   */
+  readonly uploadMs: number;
 }
 
 // =============================================================================
@@ -40,16 +74,19 @@ export interface Label309ClientConfig {
 //
 // The SDK presents the wire shape directly: caller passes a `target` enum and
 // a list of byte blobs; the SDK assembles the multipart form. Up to 32 files
-// per call. The response carries a per-file outcome entry — successful files
-// land as `{ok: true, uri, sha256, bytes}`, failed ones as `{ok: false, error}`.
+// per call. The response carries one outcome entry per file, of three kinds:
+// stored (`{ok: true, uri, sha256, bytes}`), refused (`{ok: false, error}`),
+// or accepted (`{accepted: true, attempt_id}`: the gateway took the bytes and
+// is still storing them; `GET /poe/uploads/attempts/{attempt_id}` tells how it
+// ended).
 //
-// Partial-success returns 200 with mixed entries. The SDK surfaces this via
-// `PartialUploadError` so callers can retry only the failed indices without
-// re-uploading the successful ones.
+// A 200 can mix the kinds. `uploads()` returns them as they are; the helpers
+// that need a URI follow an accepted attempt to its end and raise
+// `PartialUploadError` for a refused file, so callers can retry only the
+// refused indices without re-uploading the stored ones.
 //
-// Billing: free. The storage cost is part of the publish quote (POST
-// /poe/quote → POST /poe/publish); it is debited once at
-// publish time against the locked price snapshot.
+// Billing: an upload is not free. Storage is charged when the bytes are
+// stored; the publish that references them charges the rest.
 
 export type StorageTarget = 'arweave';
 
@@ -60,21 +97,41 @@ export interface UploadsInput {
   readonly idempotencyKey?: string;
 }
 
+/** A file the gateway stored. */
 export interface UploadSuccessEntry {
   readonly idx: number;
   readonly ok: true;
+  readonly accepted?: never;
   readonly uri: string;
   readonly sha256: string;
   readonly bytes: number;
+  /**
+   * What storing the file cost, in micro-USD: `0` when it cost nothing.
+   * Absent when the file matched bytes that were already stored.
+   */
+  readonly charged_usd_micros?: number;
 }
 
+/** A file the gateway refused; nothing was stored or charged for it. */
 export interface UploadFailureEntry {
   readonly idx: number;
   readonly ok: false;
+  readonly accepted?: never;
   readonly error: { readonly code: string; readonly detail: string };
 }
 
-export type UploadEntry = UploadSuccessEntry | UploadFailureEntry;
+/**
+ * A file the gateway took and is still storing. Its outcome is read from
+ * `GET /poe/uploads/attempts/{attempt_id}` (see {@link UploadAttemptStatus}).
+ */
+export interface UploadAcceptedEntry {
+  readonly idx: number;
+  readonly ok?: never;
+  readonly accepted: true;
+  readonly attempt_id: string;
+}
+
+export type UploadEntry = UploadSuccessEntry | UploadFailureEntry | UploadAcceptedEntry;
 
 export interface UploadsResponse {
   readonly uploads: ReadonlyArray<UploadEntry>;
@@ -89,9 +146,8 @@ export interface UploadsResponse {
 // fixed-size chunk (out of order / in parallel is allowed), then complete. The
 // gateway assembles the chunks server-side and runs the SAME storage pipeline
 // the single-shot multipart upload runs, so both paths converge on one `ar://`
-// URI and one charge per logical file. The single-shot `uploads()` is unchanged
-// — the session flow is purely additive and chosen by `uploadResumable()` on
-// file size.
+// URI and one charge per logical file. `uploadResumable()` chooses between the
+// two by file size.
 //
 // Chunk size is the SERVER's decision: the create response returns the
 // authoritative `chunk_bytes` (the value it will accept) and a `max_chunk_bytes`
@@ -190,8 +246,7 @@ export interface UploadSessionAcceptedResponse {
 }
 
 export type UploadSessionCompleteResponse =
-  | UploadSessionCompletedResponse
-  | UploadSessionAcceptedResponse;
+  UploadSessionCompletedResponse | UploadSessionAcceptedResponse;
 
 /**
  * `GET /poe/uploads/attempts/{attempt_id}` — the terminal poll target
@@ -209,7 +264,11 @@ export type UploadSessionCompleteResponse =
  */
 export type UploadAttemptState = 'reserved' | 'committed' | 'released';
 
-export type UploadAttemptReleaseReason = 'provider_rejected' | 'unrecoverable_staged_content_lost';
+export type UploadAttemptReleaseReason =
+  | 'provider_rejected'
+  | 'unrecoverable_staged_content_lost'
+  | 'sends_exhausted'
+  | 'closed_by_operator';
 
 interface UploadAttemptCommon {
   readonly attempt_id: string;
@@ -231,18 +290,22 @@ export interface UploadAttemptCommitted extends UploadAttemptCommon {
 export interface UploadAttemptReleased extends UploadAttemptCommon {
   readonly state: 'released';
   /**
-   * Why the attempt failed. The gateway emits a closed set today
-   * (`provider_rejected` — retry; `unrecoverable_staged_content_lost` —
-   * re-upload), but a forward-compatible consumer should treat the value as an
-   * opaque string.
+   * Why the attempt failed. Nothing was charged, whatever the reason:
+   *
+   *   - `provider_rejected`: the storage provider refused the upload;
+   *   - `unrecoverable_staged_content_lost`: the gateway lost the bytes before
+   *     the provider received them;
+   *   - `sends_exhausted`: no send to the provider went through in all the
+   *     tries an upload gets;
+   *   - `closed_by_operator`: the operator of the gateway ended it.
+   *
+   * A gateway may name others, so treat the value as an open set.
    */
   readonly reason: UploadAttemptReleaseReason | (string & {});
 }
 
 export type UploadAttemptStatus =
-  | UploadAttemptReserved
-  | UploadAttemptCommitted
-  | UploadAttemptReleased;
+  UploadAttemptReserved | UploadAttemptCommitted | UploadAttemptReleased;
 
 // -----------------------------------------------------------------------------
 // uploadResumable() — high-level threshold-gated single-file upload
@@ -281,7 +344,7 @@ export interface UploadResumableInput {
    */
   readonly source: ResumableSourceInput;
   /**
-   * Files at or below this size use the single-shot `uploads()` path unchanged;
+   * Files at or below this size go up in one `POST /poe/uploads` request;
    * larger files use the session flow. Defaults to ~48 MiB so an upload clears
    * common CDN/proxy single-request body caps below 100 MB.
    */
@@ -294,21 +357,49 @@ export interface UploadResumableInput {
   readonly chunkBytes?: number;
   /** Number of chunk PUTs in flight at once (default 4). */
   readonly parallelism?: number;
-  /** Per-chunk retry attempts on a transient PUT failure (default 4). */
-  readonly maxChunkRetries?: number;
   /**
-   * Stable key for `POST .../complete` replay. When omitted the helper derives
-   * one deterministically from the declared digest so a re-invocation replays
-   * the same terminal result rather than racing a second completion.
+   * How many times a request of this upload is repeated after a transient
+   * failure (a dropped connection, a timeout, HTTP 408/429/5xx, a storage
+   * backend that reports itself momentarily unavailable). Default 4, with
+   * pauses of 250 ms, 500 ms, 1 s and 2 s, never shorter than a `Retry-After`
+   * the gateway sent. Applies to each chunk PUT, the session status read, the
+   * completion, the attempt poll and the single-shot upload alike; creating a
+   * session is never repeated.
+   */
+  readonly maxRetries?: number;
+  /**
+   * Sent as `Idempotency-Key` on the request that makes the gateway store the
+   * bytes: the single-shot upload, or the session completion. The helper never
+   * invents one: without it no such header is sent. Like every idempotency
+   * key the client takes, it may contain visible ASCII characters only; any
+   * other value is a `TypeError` before anything is sent.
    */
   readonly idempotencyKey?: string;
   /** MIME type recorded for the assembled data item. */
   readonly contentType?: string;
   /**
-   * Resume an interrupted upload: pass a `session_id` from a prior attempt and
-   * the helper GETs its status and uploads only the missing indices.
+   * Resume an interrupted upload: pass the `sessionId` a failed call reported
+   * (`ResumableUploadError.sessionId`, or `onSessionCreated`) and the helper
+   * reads the session's status and uploads only the missing chunks. A request
+   * the gateway refused without ending the session (a wrong key, an empty
+   * balance, a reused idempotency key) leaves the session in place too and is
+   * continued the same way. The source must be the one the session was created
+   * for: a source of another size is refused with `SOURCE_MISMATCH` before
+   * anything is sent.
    */
   readonly sessionId?: string;
+  /**
+   * The SHA-256 of the source as hex, for a caller that already knows it. A
+   * mismatch is refused with `SOURCE_MISMATCH` before anything is sent.
+   *
+   * A new upload compares it with the bytes it is about to send, so a file
+   * that changed since the caller hashed it is not stored and charged. A
+   * resume compares it with the digest the session was created for, without
+   * reading the source again. Left out, a new upload stores whatever the
+   * source holds, and a resume can only compare sizes: a session of another
+   * file of the same size is completed and charged.
+   */
+  readonly expectedSha256?: string;
   /** Abort signal forwarded to every underlying request. */
   readonly signal?: AbortSignal;
   /**
@@ -316,14 +407,18 @@ export interface UploadResumableInput {
    * server-issued `session_id`. Persist it immediately so a crash after create
    * but before this helper returns can still resume the upload with `sessionId`.
    * Not fired on the single-shot path (there is no session) or on a create-time
-   * dedup hit. Errors thrown here propagate to the caller.
+   * dedup hit. A returned promise is awaited first, so the id can be made
+   * durable before a byte is sent. A throw or a rejection from here stops the
+   * upload with `INTERRUPTED`; the session stays on the gateway and can be
+   * resumed.
    */
-  readonly onSessionCreated?: (sessionId: string) => void;
+  readonly onSessionCreated?: (sessionId: string) => void | Promise<void>;
   /**
    * Invoked after each chunk is durably accepted (and once at 100% on the
-   * single-shot path), with cumulative progress for THIS invocation. Throwing
-   * from this callback aborts the upload. Progress reflects only work done in
-   * this call — a resume starts its count from the missing set, not from zero.
+   * single-shot path), with cumulative progress for THIS invocation. A throw
+   * from here stops the upload with `INTERRUPTED`; the session stays on the
+   * gateway and can be resumed. Progress reflects only work done in this call:
+   * a resume starts its count from the missing set, not from zero.
    */
   readonly onProgress?: (progress: UploadProgress) => void;
 }
@@ -338,6 +433,13 @@ export interface UploadResumableResult {
   readonly bytes: number;
   /** `true` when the bytes were already stored (create-time or commit-time dedup). */
   readonly deduplicated: boolean;
+  /**
+   * What the gateway charged for storing the bytes, in micro-USD, when its
+   * answer says: `0` for bytes that cost nothing this time. Absent when the
+   * answer names no charge (an upload that matched stored bytes before it was
+   * sent, a resumed session that had already finished).
+   */
+  readonly chargedUsdMicros?: number;
   /** Which ingress path carried the bytes. */
   readonly mode: 'single-shot' | 'chunked';
 }
@@ -362,8 +464,12 @@ export interface QuoteInput {
   readonly recordBytes: number;
   /** Number of sealed-PoE recipients (each adds an envelope slot). */
   readonly recipientCount: number;
-  /** Sum of all file bytes uploaded for this record (0 for hash-only). */
-  readonly fileBytesTotal: number;
+  /**
+   * The size in bytes of each file the publish stores (empty for a hash-only
+   * record). Storage is charged per file, and a gateway can store small files
+   * free of charge, so several files need their own sizes for an exact price.
+   */
+  readonly fileSizes: ReadonlyArray<number>;
 }
 
 /**
@@ -375,9 +481,9 @@ export interface QuoteInput {
 export interface QuoteBreakdown {
   /** Cardano transaction fee component, USD micro-cents (decimal string). */
   readonly network_usd_micros: string;
-  /** Arweave storage component, USD micro-cents (decimal string). */
+  /** Storage of the files, the operator's margin on it included, USD micro-cents (decimal string). */
   readonly storage_usd_micros: string;
-  /** Service/margin component, USD micro-cents (decimal string). */
+  /** The operator's margin on the network component, USD micro-cents (decimal string). */
   readonly service_usd_micros: string;
 }
 
@@ -432,16 +538,10 @@ export interface QuoteResponse {
 // server consumes it atomically with the poe_record insert; expired or
 // already-consumed quotes raise `quote-expired` / `quote-already-consumed`.
 
-export interface RecordSignature {
-  readonly cose_sign1: string;
-  readonly cose_key?: string;
-}
-
 export interface PublishInput {
   readonly record: Uint8Array | string;
   /** UUID returned by POST /poe/quote. */
   readonly quoteId: string;
-  readonly signatures?: ReadonlyArray<RecordSignature>;
   readonly idempotencyKey?: string;
 }
 
@@ -498,9 +598,9 @@ export interface PoeWaitOptions {
   /** Milestone to resolve at (see {@link PoeWaitTarget}). */
   readonly target: PoeWaitTarget;
   /**
-   * Overall deadline in milliseconds. When it elapses first the wait rejects
-   * with `PoeWaitTimeoutError` carrying the last snapshot seen. Omit to wait
-   * without a deadline.
+   * Overall deadline in milliseconds; 30 minutes when omitted. When it elapses
+   * first the wait rejects with `PoeWaitTimeoutError` carrying the last
+   * snapshot seen.
    */
   readonly timeoutMs?: number;
   /** Abort signal; aborting rejects the wait and closes the stream. */
@@ -550,7 +650,6 @@ export interface PublishBatchEntry {
   readonly record: Uint8Array | string;
   /** UUID returned by POST /poe/quote, scoped to this record. */
   readonly quoteId: string;
-  readonly signatures?: ReadonlyArray<RecordSignature>;
 }
 
 export interface PublishBatchInput {
@@ -610,13 +709,18 @@ export interface PublishBatchResponse {
 // on anchored rows for all viewers; owner-only un-anchored rows surface
 // 'submitting' / 'failed'. The field is `null` only as defense-in-depth for
 // the impossible un-anchored-leaked-to-non-owner case.
+//
+// A record its owner published through this gateway is listed from the moment
+// it is accepted, before a transaction carries it: until then `tx_hash` is
+// `null` and the row is told apart by its `id`.
 
 export type RecordStatus = 'submitting' | 'confirming' | 'confirmed' | 'failed';
 
 export type RecordScheme = 0 | 1 | 2;
 
 export interface RecordResource {
-  readonly tx_hash: string;
+  /** The anchoring transaction; `null` while the record has not been submitted in one. */
+  readonly tx_hash: string | null;
   readonly status: RecordStatus | null;
   readonly block_height: number | null;
   readonly block_time: string | null;
@@ -627,28 +731,55 @@ export interface RecordResource {
   readonly metadata_cbor_base64: string;
   /** Owner-only — present iff the caller authenticated as the row's owner. */
   readonly account_id?: string;
+  /**
+   * Owner-only: the gateway's id of the publish (`poe_…`), the same id
+   * `poe.publish` returned and `poe.wait` follows.
+   */
+  readonly id?: string;
+  /** The conformance profile the gateway classified the record under, when it reports one. */
+  readonly conformance_profile?: ConformanceProfile;
 }
 
 // =============================================================================
 // GET /records — paginated record list (client.records.list)
 // =============================================================================
 //
-// The optional `sealed` filter narrows the page to sealed records addressed to
-// the authenticated caller (the gateway resolves "addressed to me" from the
-// identity behind the bearer token); omitting it lists every record the caller
-// may read. Each page entry is the same `RecordResource` projection
-// `records.get` returns.
+// The feed is the same for every caller: the gateway does not know who a
+// sealed record is addressed to. The optional filters narrow the page by what
+// is public about a record (its scheme, its signer, where it sits on chain);
+// finding the sealed records one can open is done on the client, by trying
+// one's own keys on each. Each page entry is the same `RecordResource`
+// projection `records.get` returns.
 
-export interface RecordsListInput {
+/**
+ * Filters shared by `records.list` and `records.count`. All are optional here;
+ * `records.count` additionally requires `signer`.
+ */
+export interface RecordsFilter {
+  /** 64 lowercase-hex characters (a 32-byte Ed25519 publisher key). */
+  readonly signer?: string;
+  /** Narrow to a single record scheme: 0 (open), 1 (sealed), or 2 (passphrase). */
+  readonly scheme?: RecordScheme;
+  /**
+   * When `true`, narrow to sealed records (scheme != 0), whoever they are
+   * addressed to.
+   */
+  readonly sealed?: boolean;
+  /** Inclusive lower bound on block height. */
+  readonly fromBlock?: number;
+  /** Inclusive upper bound on block height. */
+  readonly toBlock?: number;
+  /** Inclusive lower bound on block time (ISO8601). */
+  readonly fromTime?: string;
+  /** Inclusive upper bound on block time (ISO8601). */
+  readonly toTime?: string;
+}
+
+export interface RecordsListInput extends RecordsFilter {
   /** Opaque pagination cursor — pass back the `next_cursor` from a prior page. */
   readonly cursor?: string | null;
   /** Page size (the gateway may clamp). */
   readonly limit?: number;
-  /**
-   * When `true`, restrict the page to sealed records addressed to the
-   * authenticated caller. When omitted, list every record the caller may read.
-   */
-  readonly sealed?: boolean;
 }
 
 export interface RecordsListResponse {
@@ -681,25 +812,13 @@ export interface RecordsListResponse {
 // count with 422. The count is over the public anchored set only and carries no
 // owner-only projection.
 
-export interface RecordsCountInput {
+export interface RecordsCountInput extends RecordsFilter {
   /**
    * 64 lowercase-hex characters (a 32-byte Ed25519 publisher key). REQUIRED:
    * the gateway 422s a count without a signer, since a signer is the only filter
    * that bounds the count's cost.
    */
   readonly signer: string;
-  /** Narrow to a single record scheme: 0 (open), 1 (sealed), or 2 (passphrase). */
-  readonly scheme?: RecordScheme;
-  /** Narrow to sealed records (scheme != 0). */
-  readonly sealed?: boolean;
-  /** Inclusive lower bound on block height. */
-  readonly fromBlock?: number;
-  /** Inclusive upper bound on block height. */
-  readonly toBlock?: number;
-  /** Inclusive lower bound on block time (ISO8601). */
-  readonly fromTime?: string;
-  /** Inclusive upper bound on block time (ISO8601). */
-  readonly toTime?: string;
 }
 
 export interface RecordsCountResponse {
@@ -849,11 +968,6 @@ export interface PublishMerkleInput {
    * against the internal quote and again against any refreshed quote.
    */
   readonly maxUsdMicros?: bigint | string;
-  /**
-   * Optional idempotency key for the publish call. The leaves-list upload
-   * uses its own deterministic key derived from the leaves-list bytes.
-   */
-  readonly idempotencyKey?: string;
   /**
    * Requested chunk size for the resumable-session path taken when the
    * leaves-list blob exceeds the single-shot threshold. The server clamps the

@@ -16,6 +16,7 @@
 //   }
 
 import { decodeCanonicalCbor } from '../cbor/canonical';
+import { decodedMapEntries } from '../cbor/decoded-map';
 
 const COSE_KEY_LABEL_KTY = 1;
 const COSE_KEY_LABEL_ALG = 3;
@@ -28,14 +29,6 @@ const CRV_ED25519 = 6;
 
 const ED25519_PUBLIC_KEY_LENGTH = 32;
 
-function asMap(value: unknown): Map<unknown, unknown> | null {
-  if (value instanceof Map) return value as Map<unknown, unknown>;
-  if (value !== null && typeof value === 'object' && (value as object).constructor === Object) {
-    return new Map(Object.entries(value as Record<string, unknown>));
-  }
-  return null;
-}
-
 export function parseCoseKeyEd25519(blob: Uint8Array): Uint8Array | null {
   let decoded: unknown;
   try {
@@ -43,7 +36,7 @@ export function parseCoseKeyEd25519(blob: Uint8Array): Uint8Array | null {
   } catch {
     return null;
   }
-  const map = asMap(decoded);
+  const map = decodedMapEntries(decoded);
   if (map === null) return null;
 
   const kty = map.get(COSE_KEY_LABEL_KTY);

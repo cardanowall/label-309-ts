@@ -10,10 +10,11 @@ import { describe, expect, it } from 'vitest';
 
 import { mlkem768x25519Keygen } from '../kem/mlkem768x25519';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { EciesSealedPoeError } from './errors';
 import { eciesSealedPoeUnwrap } from './unwrap';
-import { eciesSealedPoeWrap, type Mlkem768X25519Slot, type SealedEnvelope } from './wrap';
-import type { ItemHashes } from './transcript';
+import { type Mlkem768X25519Slot, type SealedEnvelope } from './wrap';
+import type { ItemHashes } from './content-hashes';
 
 function fillBytes(b: number, n: number): Uint8Array {
   const out = new Uint8Array(n);
@@ -32,15 +33,14 @@ function buildHybrid(args: { seeds: Uint8Array[]; cek: number; nonce: number }):
   const keys = args.seeds.map((s) => mlkem768x25519Keygen(s));
   const plaintext = new TextEncoder().encode('hybrid-unwrap-unit');
   const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext,
     hashes,
     recipientPublicKeys: keys.map((k) => k.publicKey),
     kem: 'mlkem768x25519',
     cek: fillBytes(args.cek, 32),
     nonce: fillBytes(args.nonce, 24),
-    eseeds: args.seeds.map((_, i) => fillBytes(0xe0 + i, 64)),
-    skipShuffle: true,
+    ephemeralSecrets: args.seeds.map((_, i) => fillBytes(0xe0 + i, 64)),
   });
   return {
     envelope: out.envelope,

@@ -91,7 +91,8 @@ describe.each(corpus.records.map((r) => [r.tx_hash, r] as const))(
         await expect(
           defaultFetchOutbound('https://operator.example/probe', {
             method: 'GET',
-            purpose: 'https',
+            purpose: 'arweave',
+            signal: new AbortController().signal,
           }),
         ).rejects.toThrow(/ENOTFOUND|getaddrinfo|nodename|fetch failed/i);
       },

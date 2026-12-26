@@ -1,5 +1,8 @@
-// Raised by the high-level helpers (`publishSealed`, `publishMerkle`) when
-// one or more files uploaded via /poe/uploads come back with `ok: false`.
+// Raised by the upload helpers (`uploadResumable`, the sealed submit and
+// publish calls, `publishMerkle`) when a file sent via /poe/uploads comes back
+// with `ok: false`. A refusal the storage backend marked as momentary
+// (`service-unavailable`) is retried first; this error is what remains when
+// the refusal is lasting or the retries are used up.
 //
 // The error carries the full `UploadsResponse` so callers can:
 //   - retry just the failed indices (use `failedIndices` to subset their input)

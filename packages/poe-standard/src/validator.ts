@@ -14,6 +14,8 @@
 //           single MALFORMED_CBOR code.
 //   Step 2  Schema parse — the closed Zod shapes in `./schema.ts`; the mapper
 //           below lifts each Zod issue to its canonical structural code.
+//           An entry or an envelope of the wrong shape is reported for its
+//           shape alone; everything else in the record is still checked.
 //   Step 3  Domain checks — cross-field rules, registry membership, URI shape
 //           (the offline CID profile), the encryption-envelope union
 //           (typed scheme-1 vs the degrade-to-opaque reading), `sigs[i]`
@@ -40,12 +42,20 @@ import { CoseVerifyError, decodeCoseSign1 } from '@cardanowall/crypto-core/cose'
 // validator and the unwrap layer default to identical thresholds. Both are
 // deployment-pinned reference values, not wire fields — `ValidatorOptions`
 // overrides them per deployment.
-import { MAX_DECODED_ENVELOPE_BYTES, MAX_SLOTS } from '@cardanowall/crypto-core/sealed-poe';
+import {
+  MAX_DECODED_ENVELOPE_BYTES,
+  MAX_SLOTS,
+  PASSPHRASE_ARGON2_CEILING,
+  type PassphraseParams,
+} from '@cardanowall/crypto-core/sealed-poe';
 
+import { parseCid } from './cid';
 import { SEVERITY, errorCodeRegistryIndex, type ErrorCode, type Severity } from './error-codes';
+import { quoteForMessage } from './quote';
 import {
   EncScheme1Schema,
   isExtensionKey,
+  isTextKeyedMap,
   PoeRecordSchema,
   TOP_LEVEL_BASE_KEYS,
   type EncScheme1,
@@ -55,27 +65,31 @@ import {
   type PoeRecord,
   type SigEntry,
   type Slot,
+  type TextKeyedMap,
 } from './schema';
+
+export { validateCidProfile } from './cid';
 
 // =============================================================================
 // Registries (closed catalogue of this implementation)
 // =============================================================================
+//
+// Each is a `Map`, not an object: a record names its algorithms with arbitrary
+// text, and an object would also answer to "constructor" or "toString".
 
 // Content-hash algorithm registry. Map value = digest length.
-const HASH_ALG_LENGTHS: Readonly<Record<string, number>> = {
-  'sha2-256': 32,
-  'blake2b-256': 32,
-};
+const HASH_ALG_LENGTHS: ReadonlyMap<string, number> = new Map([
+  ['sha2-256', 32],
+  ['blake2b-256', 32],
+]);
 
 // Merkle list-commitment algorithm registry. Map value = root length.
-const MERKLE_COMMIT_ALG_LENGTHS: Readonly<Record<string, number>> = {
-  'rfc9162-sha256': 32,
-};
+const MERKLE_COMMIT_ALG_LENGTHS: ReadonlyMap<string, number> = new Map([['rfc9162-sha256', 32]]);
 
 // Content-format (AEAD) registry. Value = the registered `enc.nonce` length.
-const AEAD_NONCE_LENGTHS: Readonly<Record<string, number>> = {
-  'chacha20-poly1305-stream64k': 24,
-};
+const AEAD_NONCE_LENGTHS: ReadonlyMap<string, number> = new Map([
+  ['chacha20-poly1305-stream64k', 24],
+]);
 
 // Unauthenticated-cipher family. An `enc.aead` naming any of these is rejected
 // with `UNAUTHENTICATED_CIPHER_FORBIDDEN` in EVERY role — a forbidden
@@ -110,10 +124,10 @@ interface KemSlotDescriptor {
   readonly fieldLength: number;
   readonly wrapLength: number;
 }
-const KEM_SLOT_DESCRIPTORS: Readonly<Record<string, KemSlotDescriptor>> = {
-  x25519: { field: 'epk', fieldLength: 32, wrapLength: 48 },
-  mlkem768x25519: { field: 'kem_ct', fieldLength: 1120, wrapLength: 48 },
-};
+const KEM_SLOT_DESCRIPTORS: ReadonlyMap<string, KemSlotDescriptor> = new Map([
+  ['x25519', { field: 'epk', fieldLength: 32, wrapLength: 48 }],
+  ['mlkem768x25519', { field: 'kem_ct', fieldLength: 1120, wrapLength: 48 }],
+]);
 
 const KEM_FIELD_LENGTH_CODE: Readonly<Record<KemSlotField, ErrorCode>> = {
   epk: 'KEM_EPK_LENGTH_MISMATCH',
@@ -142,23 +156,6 @@ const UINT32_MAX = 0xffff_ffff;
 
 export type ValidatorRole = 'public' | 'recipient_or_strict';
 
-export interface Argon2ParamsCeiling {
-  readonly m: number;
-  readonly t: number;
-  readonly p: number;
-}
-
-// The reference deployment ceiling on Argon2id work factors — a verifier-side
-// denial-of-service backstop (a 64 GiB `m` must not be able to stall a
-// decrypt-on-paste consumer), enforced by default and distinct from the
-// normative floors. Ceilings are deployment policy, not a wire rule: override
-// per deployment, or pass `passphraseParamsCeiling: null` to disable.
-export const DEFAULT_PASSPHRASE_PARAMS_CEILING: Argon2ParamsCeiling = Object.freeze({
-  m: 2_097_152, // KiB = 2 GiB
-  t: 16,
-  p: 8,
-});
-
 export interface ValidatorOptions {
   /**
    * Names of the critical extensions this validator implements. Default: the
@@ -182,10 +179,12 @@ export interface ValidatorOptions {
   readonly maxEncEnvelopeBytes?: number;
   /**
    * Upper policy ceiling on Argon2id parameters
-   * (`ENC_PASSPHRASE_PARAMS_EXCEED_POLICY`). Defaults to
-   * `DEFAULT_PASSPHRASE_PARAMS_CEILING`; `null` disables the ceiling.
+   * (`ENC_PASSPHRASE_PARAMS_EXCEED_POLICY`): a guard against a record that
+   * asks a reader for gigabytes of memory, distinct from the normative floors.
+   * Defaults to the reference ceiling that sealing and opening enforce,
+   * `PASSPHRASE_ARGON2_CEILING`; `null` disables it.
    */
-  readonly passphraseParamsCeiling?: Argon2ParamsCeiling | null;
+  readonly passphraseParamsCeiling?: PassphraseParams | null;
 }
 
 interface ResolvedOptions {
@@ -193,7 +192,7 @@ interface ResolvedOptions {
   readonly role: ValidatorRole;
   readonly maxSlots: number;
   readonly maxEncEnvelopeBytes: number;
-  readonly passphraseParamsCeiling: Argon2ParamsCeiling | null;
+  readonly passphraseParamsCeiling: PassphraseParams | null;
 }
 
 const EMPTY_EXTENSION_SET: ReadonlySet<string> = new Set();
@@ -206,7 +205,7 @@ function resolveOptions(options?: ValidatorOptions): ResolvedOptions {
     maxEncEnvelopeBytes: options?.maxEncEnvelopeBytes ?? MAX_DECODED_ENVELOPE_BYTES,
     passphraseParamsCeiling:
       options?.passphraseParamsCeiling === undefined
-        ? DEFAULT_PASSPHRASE_PARAMS_CEILING
+        ? PASSPHRASE_ARGON2_CEILING
         : options.passphraseParamsCeiling,
   };
 }
@@ -266,74 +265,19 @@ export function validatePoeRecord(bytes: Uint8Array, options?: ValidatorOptions)
     };
   }
 
-  // Step 2 pre-guard — non-text map keys. Every map at a typed grammar
-  // position is text-keyed; the canonical decoder surfaces a map carrying any
-  // non-text key as a `Map` (an all-text-key map decodes to a plain object).
-  // A `Map` is still a JS object, so an object schema run over it would read
-  // its (absent) named properties and mis-report every required field as
-  // missing — the violation is detected here instead and attributed at the
-  // containing map as SCHEMA_TYPE_MISMATCH, foreclosing the parse the same
-  // way any other unparseable shape does.
-  const nonTextKeyIssues = collectNonTextKeyMapIssues(decoded);
-  if (nonTextKeyIssues.length > 0) {
-    return { valid: false, issues: sortIssues(nonTextKeyIssues) };
-  }
-
-  // Step 2 — schema parse. A failed parse forecloses the domain pass (there
-  // is no typed record to walk); its issues are emitted sorted.
+  // Step 2 — schema parse.
   const parse = PoeRecordSchema.safeParse(decoded);
-  if (!parse.success) {
-    return { valid: false, issues: sortIssues(mapZodIssues(parse.error.issues, decoded)) };
-  }
+  const issues = parse.success ? [] : mapZodIssues(parse.error.issues, decoded);
 
   // Step 3 — domain checks. Issues of every severity are collected together;
   // no error-severity issue stops the walk.
-  const record = parse.data;
-  const issues: ValidationIssue[] = [];
-
-  checkContentCommitmentPresence(record, issues);
-
-  // `crit[]` shape rules run before the per-entry support check.
-  const decodedTopKeys = topLevelKeysOf(decoded);
-  checkCrit(record, decodedTopKeys, opts.supportedCriticalExtensions, issues);
-
-  // Unknown top-level fields: keys outside the base set that match neither
-  // extension-key namespace (typos, control-character keys).
-  for (const key of decodedTopKeys) {
-    if (TOP_LEVEL_BASE_KEYS.has(key)) continue;
-    if (isExtensionKey(key)) continue;
-    issues.push(issueOf('SCHEMA_UNKNOWN_FIELD', [key], `unknown top-level field: ${key}`));
-  }
-
-  const items = record.items ?? [];
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i]!;
-    checkItemHashes(item, i, issues);
-    if (item.uris !== undefined) checkUris(item.uris, ['items', i, 'uris'], issues);
-    if (item.enc !== undefined) checkItemEnc(item, i, opts, issues);
-  }
-
-  const merkle = record.merkle ?? [];
-  for (let i = 0; i < merkle.length; i++) {
-    checkMerkleCommit(merkle[i]!, i, issues);
-  }
-
-  if (record.sigs !== undefined) {
-    if (record.sigs.length === 0) {
-      issues.push(
-        issueOf('SCHEMA_TYPE_MISMATCH', ['sigs'], 'sigs[] must be non-empty when present'),
-      );
-    }
-    for (let i = 0; i < record.sigs.length; i++) {
-      checkSigEntry(record.sigs[i]!, i, issues);
-    }
-  }
+  if (isTextKeyedMap(decoded)) checkRecord(decoded, opts, issues);
 
   // Step 4 — result emission. The full issue list is sorted once (path
   // segment-wise, registry-order tie-break); the record is valid iff no
   // error-severity issue is present, and warnings / info never fail it.
   const sorted = sortIssues(issues);
-  if (sorted.some((issue) => issue.severity === 'error')) {
+  if (!parse.success || sorted.some((issue) => issue.severity === 'error')) {
     return { valid: false, issues: sorted };
   }
   const warnings = sorted.filter((issue) => issue.severity === 'warning');
@@ -343,7 +287,7 @@ export function validatePoeRecord(bytes: Uint8Array, options?: ValidatorOptions)
     record: PoeRecord;
     warnings?: ReadonlyArray<ValidationIssue>;
     info?: ReadonlyArray<ValidationIssue>;
-  } = { valid: true, record };
+  } = { valid: true, record: parse.data };
   if (warnings.length > 0) result.warnings = warnings;
   if (info.length > 0) result.info = info;
   return result;
@@ -368,7 +312,7 @@ function mapZodIssues(
       for (const key of zissue.keys) {
         const path = [...(zissue.path as ReadonlyArray<string | number>), key];
         const code = unknownKeyCode(path);
-        out.push(issueOf(code, path, `unrecognized key '${key}' in a closed map`));
+        out.push(issueOf(code, path, `unrecognized key ${quoteForMessage(key)} in a closed map`));
       }
       continue;
     }
@@ -389,47 +333,6 @@ function unknownKeyCode(path: ReadonlyArray<string | number>): ErrorCode {
   return 'SCHEMA_UNKNOWN_FIELD';
 }
 
-// Non-text-key detection over the typed grammar positions reachable from the
-// record root: the root map, each `items[i]` / `merkle[i]` / `sigs[i]` entry,
-// and the `hashes` / `enc` maps inside an item. Positions inside extension
-// values are deliberately NOT walked — extension values admit any CBOR value
-// the canonical profile allows, integer-keyed maps included. The interior of
-// a supported `enc` envelope is scanned by the envelope dispatch itself (the
-// opaque reading likewise admits arbitrary extension values).
-function collectNonTextKeyMapIssues(decoded: unknown): ValidationIssue[] {
-  const issues: ValidationIssue[] = [];
-  const flag = (path: ReadonlyArray<string | number>): void => {
-    issues.push(
-      issueOf(
-        'SCHEMA_TYPE_MISMATCH',
-        path,
-        'CBOR map carries a non-text key where a text-keyed map is required',
-      ),
-    );
-  };
-  if (decoded instanceof Map) {
-    flag([]);
-    return issues;
-  }
-  if (decoded === null || typeof decoded !== 'object' || Array.isArray(decoded)) return issues;
-  const record = decoded as Record<string, unknown>;
-  for (const field of ['items', 'merkle', 'sigs'] as const) {
-    const entries = record[field];
-    if (!Array.isArray(entries)) continue;
-    entries.forEach((entry, i) => {
-      if (entry instanceof Map) {
-        flag([field, i]);
-        return;
-      }
-      if (field !== 'items' || entry === null || typeof entry !== 'object') return;
-      const item = entry as Record<string, unknown>;
-      if (item['hashes'] instanceof Map) flag([field, i, 'hashes']);
-      if (item['enc'] instanceof Map) flag([field, i, 'enc']);
-    });
-  }
-  return issues;
-}
-
 function mapZodIssue(zissue: z.core.$ZodIssue, decodedRoot?: unknown): ValidationIssue {
   const path = zissue.path as ReadonlyArray<string | number>;
   // Refinements with an explicit `params.code` win unconditionally — they are
@@ -441,77 +344,93 @@ function mapZodIssue(zissue: z.core.$ZodIssue, decodedRoot?: unknown): Validatio
     return issueOf(explicit, path, zissue.message);
   }
 
-  const valueAtIssue = valueAtPath(decodedRoot, path);
-
-  // A CBOR map carrying any non-text key decodes to a `Map` (an all-text-key
-  // map decodes to a plain object), and every registered map position in the
-  // grammar is text-keyed — so a `Map` anywhere a registered map is expected
-  // is a non-text-key violation, reported as SCHEMA_TYPE_MISMATCH at the
-  // containing map regardless of which position it sits in.
-  if (valueAtIssue instanceof Map) {
-    return issueOf(
-      'SCHEMA_TYPE_MISMATCH',
-      path,
-      'CBOR map carries a non-text key where a text-keyed map is required',
-    );
-  }
-
-  // Path-based dispatch:
-  //   `sigs[i]…` → SIG_ENTRY_INVALID_SHAPE (the sig-entry closed-map rule)
-  //   a slot element or a field within a slot → ENC_SLOT_INVALID_SHAPE
-  //   `v` literal mismatch / missing → SCHEMA_INVALID_LITERAL vs
-  //     SCHEMA_MISSING_REQUIRED.
-  const inSigsEntry = path.length >= 2 && path[0] === 'sigs' && typeof path[1] === 'number';
-
+  // By position: `sigs[i]…` → SIG_ENTRY_INVALID_SHAPE (the sig-entry closed-map
+  // rule), a slot element or a field within a slot → ENC_SLOT_INVALID_SHAPE.
+  //
   // The typed envelope parse runs with the `enc` map as its root, so a slot
   // issue arrives with the relative path `slots[j]…`; `checkItemEnc` prefixes
   // the `items[i].enc` segments afterwards. (The top-level record parse never
   // descends into `enc` — the item schema holds it as `unknown` for the
   // typed-vs-opaque dispatch.)
-  const isInSlotEntry = path.length >= 2 && path[0] === 'slots' && typeof path[1] === 'number';
+  const inEntryOf = (field: string): boolean =>
+    path.length >= 2 && path[0] === field && typeof path[1] === 'number';
+  if (inEntryOf('slots')) return issueOf('ENC_SLOT_INVALID_SHAPE', path, zissue.message);
+  if (inEntryOf('sigs')) return issueOf('SIG_ENTRY_INVALID_SHAPE', path, zissue.message);
 
-  const isMissing = valueAtIssue === undefined;
-
-  switch (zissue.code) {
-    case 'invalid_type':
-      if (isInSlotEntry) return issueOf('ENC_SLOT_INVALID_SHAPE', path, zissue.message);
-      if (isMissing) {
-        if (inSigsEntry) return issueOf('SIG_ENTRY_INVALID_SHAPE', path, zissue.message);
-        return issueOf('SCHEMA_MISSING_REQUIRED', path, zissue.message);
-      }
-      if (inSigsEntry) return issueOf('SIG_ENTRY_INVALID_SHAPE', path, zissue.message);
-      return issueOf('SCHEMA_TYPE_MISMATCH', path, zissue.message);
-    case 'invalid_value':
-      // `z.literal(1)` emits `invalid_value` for both a missing field AND a
-      // present-but-wrong value; disambiguate via the runtime value.
-      if (isMissing) return issueOf('SCHEMA_MISSING_REQUIRED', path, zissue.message);
-      return issueOf('SCHEMA_INVALID_LITERAL', path, zissue.message);
-    case 'invalid_union':
-    case 'invalid_format':
-    case 'too_big':
-    case 'too_small':
-    case 'invalid_key':
-    case 'invalid_element':
-    case 'custom':
-    default:
-      if (isInSlotEntry) return issueOf('ENC_SLOT_INVALID_SHAPE', path, zissue.message);
-      if (inSigsEntry) return issueOf('SIG_ENTRY_INVALID_SHAPE', path, zissue.message);
-      return issueOf('SCHEMA_TYPE_MISMATCH', path, zissue.message);
+  // Everywhere else a field is absent, or holds the wrong literal (`v`), or the
+  // wrong type. Zod names an absent field after whatever its schema wanted there,
+  // so absence is read off the value.
+  if (valueAtPath(decodedRoot, path) === undefined) {
+    return issueOf('SCHEMA_MISSING_REQUIRED', path, zissue.message);
   }
+  return issueOf(
+    zissue.code === 'invalid_value' ? 'SCHEMA_INVALID_LITERAL' : 'SCHEMA_TYPE_MISMATCH',
+    path,
+    zissue.message,
+  );
 }
 
 // =============================================================================
 // Step 3 helpers — domain checks
 // =============================================================================
 
-// Content-commitment rule: a record MUST carry at least one of `items[]` or
-// `merkle[]` non-empty (SCHEMA_EMPTY_RECORD when both are empty or absent).
-// When exactly one of them is present-but-empty beside a non-empty sibling,
-// the empty array itself violates its `1*` cardinality.
-function checkContentCommitmentPresence(record: PoeRecord, issues: ValidationIssue[]): void {
-  const itemsLen = record.items?.length ?? 0;
-  const merkleLen = record.merkle?.length ?? 0;
-  if (itemsLen === 0 && merkleLen === 0) {
+// `issues` holds what the schema parse found. The rules on the record's own
+// fields read a field only when it has the right type; an entry of `items`,
+// `merkle`, or `sigs` is judged only when its shape is right, so the typed
+// checks below never see anything else.
+function checkRecord(record: TextKeyedMap, opts: ResolvedOptions, issues: ValidationIssue[]): void {
+  const misshapen = new Set(issues.map(({ path }) => entryKey(path[0], path[1])));
+  const eachEntry = <Entry>(
+    field: 'items' | 'merkle' | 'sigs',
+    check: (entry: Entry, idx: number) => void,
+  ): void => {
+    const entries = record[field];
+    if (!Array.isArray(entries)) return;
+    entries.forEach((entry, i) => {
+      if (!misshapen.has(entryKey(field, i))) check(entry as Entry, i);
+    });
+  };
+
+  checkCardinality(record, issues);
+
+  // Unknown top-level fields: keys outside the base set that match neither
+  // extension-key namespace (typos, control-character keys).
+  const topLevelKeys = new Set(Object.keys(record));
+  for (const key of topLevelKeys) {
+    if (TOP_LEVEL_BASE_KEYS.has(key) || isExtensionKey(key)) continue;
+    issues.push(
+      issueOf('SCHEMA_UNKNOWN_FIELD', [key], `unknown top-level field: ${quoteForMessage(key)}`),
+    );
+  }
+  const crit = record['crit'];
+  if (Array.isArray(crit)) checkCrit(crit, topLevelKeys, opts.supportedCriticalExtensions, issues);
+
+  eachEntry<ItemEntry>('items', (item, i) => {
+    checkItemHashes(item, i, issues);
+    if (item.uris !== undefined) checkUris(item.uris, ['items', i, 'uris'], issues);
+    if (item.enc !== undefined) checkItemEnc(item, i, opts, issues);
+  });
+  eachEntry<MerkleCommit>('merkle', (commit, i) => checkMerkleCommit(commit, i, issues));
+  eachEntry<SigEntry>('sigs', (entry, i) => checkSigEntry(entry, i, issues));
+}
+
+function entryKey(field: unknown, index: unknown): string {
+  return `${String(field)}.${String(index)}`;
+}
+
+// Cardinality: a record commits to at least one item or Merkle root
+// (SCHEMA_EMPTY_RECORD at the root otherwise), and an array that is present is
+// not empty. A record that commits to nothing is reported once, not again at its
+// empty arrays. A field that is no array has no count to check.
+function checkCardinality(record: TextKeyedMap, issues: ValidationIssue[]): void {
+  const isEmpty = (field: string): boolean => {
+    const entries = record[field];
+    return Array.isArray(entries) && entries.length === 0;
+  };
+  const commitsToNothing = ['items', 'merkle'].every(
+    (field) => record[field] === undefined || isEmpty(field),
+  );
+  if (commitsToNothing) {
     issues.push(
       issueOf(
         'SCHEMA_EMPTY_RECORD',
@@ -519,17 +438,13 @@ function checkContentCommitmentPresence(record: PoeRecord, issues: ValidationIss
         'record must carry at least one of items[] or merkle[] non-empty',
       ),
     );
-    return;
   }
-  if (record.items !== undefined && itemsLen === 0) {
-    issues.push(
-      issueOf('SCHEMA_TYPE_MISMATCH', ['items'], 'items[] must be non-empty when present'),
-    );
-  }
-  if (record.merkle !== undefined && merkleLen === 0) {
-    issues.push(
-      issueOf('SCHEMA_TYPE_MISMATCH', ['merkle'], 'merkle[] must be non-empty when present'),
-    );
+  for (const field of commitsToNothing ? ['sigs'] : ['items', 'merkle', 'sigs']) {
+    if (isEmpty(field)) {
+      issues.push(
+        issueOf('SCHEMA_TYPE_MISMATCH', [field], `${field}[] must be non-empty when present`),
+      );
+    }
   }
 }
 
@@ -547,13 +462,17 @@ function checkItemHashes(item: ItemEntry, idx: number, issues: ValidationIssue[]
     return;
   }
   for (const [alg, digest] of entries) {
-    if (!(alg in HASH_ALG_LENGTHS)) {
+    const expected = HASH_ALG_LENGTHS.get(alg);
+    if (expected === undefined) {
       issues.push(
-        issueOf('UNSUPPORTED_HASH_ALG', ['items', idx, 'hashes', alg], `unknown hash alg: ${alg}`),
+        issueOf(
+          'UNSUPPORTED_HASH_ALG',
+          ['items', idx, 'hashes', alg],
+          `unknown hash alg: ${quoteForMessage(alg)}`,
+        ),
       );
       continue;
     }
-    const expected = HASH_ALG_LENGTHS[alg]!;
     if (digest.length !== expected) {
       issues.push(
         issueOf(
@@ -622,12 +541,13 @@ export function fetchSetUriRejection(uri: string): string | null {
       : 'ar:// URI does not match `^ar://[A-Za-z0-9_-]{43}$` (43-char base64url txid, no path/query/fragment)';
   }
   if (scheme === 'ipfs') {
-    // Full offline CID parse (not a prefix heuristic).
-    const slashIdx = rest.indexOf('/');
-    const cid = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
-    return validateCidProfile(cid)
-      ? null
-      : 'ipfs:// URI is not a valid CID under the Label 309 profile';
+    const slash = rest.indexOf('/');
+    const cid = parseCid(slash === -1 ? rest : rest.slice(0, slash));
+    if (cid === null) return 'ipfs:// URI is not a valid CID under the Label 309 profile';
+    if (cid.version === 0 && slash !== -1) {
+      return 'a CIDv0 takes no path under the Label 309 profile; write the CID as CIDv1';
+    }
+    return null;
   }
   return 'unsupported URI scheme; v1 PoE URI set is {ar://, ipfs://}';
 }
@@ -694,7 +614,7 @@ function checkItemEnc(
   // REGISTERED content hash — the ciphertext is otherwise bound to no
   // plaintext digest. A presence check, not a non-empty check: `{md5: …}`
   // fails it (and MAY co-fire with UNSUPPORTED_HASH_ALG on the same item).
-  const hasContentHash = Object.keys(item.hashes).some((alg) => alg in HASH_ALG_LENGTHS);
+  const hasContentHash = Object.keys(item.hashes).some((alg) => HASH_ALG_LENGTHS.has(alg));
   if (!hasContentHash) {
     issues.push(
       issueOf(
@@ -705,19 +625,13 @@ function checkItemEnc(
     );
   }
 
-  // The pre-guard has already rejected an `enc` that decoded to a `Map`
-  // (non-text keys), so a well-typed envelope arrives here as a plain object.
   const rawEnc = item.enc;
-  if (
-    rawEnc === null ||
-    typeof rawEnc !== 'object' ||
-    Array.isArray(rawEnc) ||
-    rawEnc instanceof Uint8Array
-  ) {
-    issues.push(issueOf('SCHEMA_TYPE_MISMATCH', encPath, 'enc must be a CBOR map'));
+  if (!isTextKeyedMap(rawEnc)) {
+    issues.push(
+      issueOf('SCHEMA_TYPE_MISMATCH', encPath, 'enc must be a CBOR map with text keys only'),
+    );
     return;
   }
-  const enc = rawEnc as Record<string, unknown>;
 
   // Decoded-envelope byte resource bound — a generic decode limit that
   // applies in every reading, opaque included. Canonical decode → canonical
@@ -736,7 +650,7 @@ function checkItemEnc(
 
   // `scheme` is structurally required in BOTH readings, as a CBOR unsigned
   // integer (the opaque grammar admits any uint; the typed grammar pins 1).
-  const scheme = enc['scheme'];
+  const scheme = rawEnc['scheme'];
   if (scheme === undefined) {
     issues.push(
       issueOf('SCHEMA_MISSING_REQUIRED', [...encPath, 'scheme'], 'enc.scheme is required'),
@@ -755,13 +669,13 @@ function checkItemEnc(
   }
 
   // Forbidden-cipher carve-out: rejected in every role, never opaque.
-  const aead = enc['aead'];
+  const aead = rawEnc['aead'];
   if (typeof aead === 'string' && UNAUTHENTICATED_CIPHER_RE.test(aead)) {
     issues.push(
       issueOf(
         'UNAUTHENTICATED_CIPHER_FORBIDDEN',
         [...encPath, 'aead'],
-        `'${aead}' is an unauthenticated cipher; Label 309 mandates an authenticated (AEAD) cipher`,
+        `${quoteForMessage(aead)} is an unauthenticated cipher; Label 309 mandates an authenticated (AEAD) cipher`,
       ),
     );
     return;
@@ -770,22 +684,22 @@ function checkItemEnc(
   // Unknown-envelope rule: collect every identifier outside the implemented
   // set. A non-text `kem` / `aead` is not an identifier at all — it is a type
   // violation of whichever reading applies, handled by the typed pass below.
-  const kem = enc['kem'];
+  const kem = rawEnc['kem'];
   const unsupported: Array<{ field: 'scheme' | 'kem' | 'aead'; code: ErrorCode; id: string }> = [];
   if (!(typeof scheme === 'number' && scheme === 1)) {
     unsupported.push({ field: 'scheme', code: 'UNSUPPORTED_ENVELOPE_SCHEME', id: String(scheme) });
   }
-  if (typeof kem === 'string' && !(kem in KEM_SLOT_DESCRIPTORS)) {
+  if (typeof kem === 'string' && !KEM_SLOT_DESCRIPTORS.has(kem)) {
     unsupported.push({ field: 'kem', code: 'UNSUPPORTED_KEM_ALG', id: kem });
   }
-  if (typeof aead === 'string' && !(aead in AEAD_NONCE_LENGTHS)) {
+  if (typeof aead === 'string' && !AEAD_NONCE_LENGTHS.has(aead)) {
     unsupported.push({ field: 'aead', code: 'UNSUPPORTED_AEAD_ALG', id: aead });
   }
   if (unsupported.length > 0) {
     // Degrade to opaque: the envelope is bounded metadata only. No shape,
     // length, nonce, slot, or key-path rule may be applied against an
     // unknown identifier.
-    const named = unsupported.map((u) => `${u.field}=${u.id}`).join(', ');
+    const named = unsupported.map((u) => `${u.field}=${quoteForMessage(u.id)}`).join(', ');
     const message =
       `envelope uses identifiers this implementation does not support (${named}); ` +
       'the envelope is opaque and only the content-hash claim is validated';
@@ -793,7 +707,11 @@ function checkItemEnc(
       issues.push({ code: 'ENC_UNSUPPORTED', path: encPath, message, severity: 'error' });
       for (const u of unsupported) {
         issues.push(
-          issueOf(u.code, [...encPath, u.field], `enc.${u.field} '${u.id}' is not supported`),
+          issueOf(
+            u.code,
+            [...encPath, u.field],
+            `enc.${u.field} ${quoteForMessage(u.id)} is not supported`,
+          ),
         );
       }
     } else {
@@ -803,15 +721,7 @@ function checkItemEnc(
   }
 
   // Fully supported identifiers → the typed scheme-1 pass is mandatory.
-  // Non-text-key maps inside the typed envelope (a slot, the passphrase
-  // block, its params) are rejected first, at the containing map — the same
-  // pre-guard rule the record level applies, scoped here because only the
-  // typed reading constrains the envelope interior.
-  const internalMapIssues = encInternalNonTextKeyIssues(enc, encPath);
-  if (internalMapIssues.length > 0) {
-    issues.push(...internalMapIssues);
-    return;
-  }
+  // An envelope that fails its shape is not judged further.
   const encParse = EncScheme1Schema.safeParse(rawEnc);
   if (!encParse.success) {
     for (const mapped of mapZodIssues(encParse.error.issues, rawEnc)) {
@@ -820,38 +730,6 @@ function checkItemEnc(
     return;
   }
   checkScheme1Envelope(encParse.data, rawEnc, encPath, opts, issues);
-}
-
-// Non-text-key maps at the typed envelope's interior positions: each slot,
-// the passphrase block, and its `params` map.
-function encInternalNonTextKeyIssues(
-  enc: Record<string, unknown>,
-  encPath: ReadonlyArray<string | number>,
-): ValidationIssue[] {
-  const issues: ValidationIssue[] = [];
-  const flag = (path: ReadonlyArray<string | number>): void => {
-    issues.push(
-      issueOf(
-        'SCHEMA_TYPE_MISMATCH',
-        path,
-        'CBOR map carries a non-text key where a text-keyed map is required',
-      ),
-    );
-  };
-  const slots = enc['slots'];
-  if (Array.isArray(slots)) {
-    slots.forEach((slot, i) => {
-      if (slot instanceof Map) flag([...encPath, 'slots', i]);
-    });
-  }
-  const passphrase = enc['passphrase'];
-  if (passphrase instanceof Map) {
-    flag([...encPath, 'passphrase']);
-  } else if (passphrase !== null && typeof passphrase === 'object' && !Array.isArray(passphrase)) {
-    const params = (passphrase as Record<string, unknown>)['params'];
-    if (params instanceof Map) flag([...encPath, 'passphrase', 'params']);
-  }
-  return issues;
 }
 
 function checkScheme1Envelope(
@@ -864,7 +742,7 @@ function checkScheme1Envelope(
   // Nonce length is registered per content format (24 bytes for
   // chacha20-poly1305-stream64k). Checked only under a supported `aead` —
   // which is guaranteed on this path.
-  const expectedNonceLen = AEAD_NONCE_LENGTHS[enc.aead]!;
+  const expectedNonceLen = AEAD_NONCE_LENGTHS.get(enc.aead)!;
   if (enc.nonce.length !== expectedNonceLen) {
     issues.push(
       issueOf(
@@ -935,7 +813,7 @@ function checkScheme1Envelope(
       );
     } else if (hasKem) {
       // The descriptor exists — `kem` is registered on this path.
-      const descriptor = KEM_SLOT_DESCRIPTORS[enc.kem!]!;
+      const descriptor = KEM_SLOT_DESCRIPTORS.get(enc.kem!)!;
       const rawSlotKeys = rawSlotKeySets(rawEnc);
       // Per-slot KEK uniqueness: the zero-nonce per-slot wrap is safe only
       // because each slot draws fresh KEM randomness; two slots sharing the
@@ -1009,7 +887,7 @@ function checkSlotShape(
         issueOf(
           'ENC_SLOT_INVALID_SHAPE',
           [...slotPath, key],
-          `slot carries unexpected key '${key}'; a slot is a 2-key map {${descriptor.field}, wrap}`,
+          `slot carries unexpected key ${quoteForMessage(key)}; a slot is a 2-key map {${descriptor.field}, wrap}`,
         ),
       );
     }
@@ -1067,7 +945,7 @@ function checkPassphraseBlock(
       issueOf(
         'ENC_PASSPHRASE_ALG_UNSUPPORTED',
         [...ppPath, 'alg'],
-        `unknown passphrase kdf alg: ${pp.alg}`,
+        `unknown passphrase kdf alg: ${quoteForMessage(pp.alg)}`,
       ),
     );
     return; // no algorithm-specific params rule can apply
@@ -1082,7 +960,7 @@ function checkPassphraseBlock(
         issueOf(
           'SCHEMA_UNKNOWN_FIELD',
           [...paramsPath, key],
-          `unknown argon2id params field: ${key}`,
+          `unknown argon2id params field: ${quoteForMessage(key)}`,
         ),
       );
     }
@@ -1171,25 +1049,23 @@ function rawSlotKeySets(rawEnc: object): ReadonlyArray<ReadonlySet<string>> {
 
 function checkMerkleCommit(commit: MerkleCommit, idx: number, issues: ValidationIssue[]): void {
   const basePath: ReadonlyArray<string | number> = ['merkle', idx];
-  if (!(commit.alg in MERKLE_COMMIT_ALG_LENGTHS)) {
+  const expectedRootLen = MERKLE_COMMIT_ALG_LENGTHS.get(commit.alg);
+  if (expectedRootLen === undefined) {
     issues.push(
       issueOf(
         'UNSUPPORTED_MERKLE_COMMIT_ALG',
         [...basePath, 'alg'],
-        `unknown merkle commitment alg: ${commit.alg}`,
+        `unknown merkle commitment alg: ${quoteForMessage(commit.alg)}`,
       ),
     );
-  } else {
-    const expected = MERKLE_COMMIT_ALG_LENGTHS[commit.alg]!;
-    if (commit.root.length !== expected) {
-      issues.push(
-        issueOf(
-          'HASH_DIGEST_LENGTH_MISMATCH',
-          [...basePath, 'root'],
-          `merkle entry root length ${commit.root.length} != ${expected} for ${commit.alg}`,
-        ),
-      );
-    }
+  } else if (commit.root.length !== expectedRootLen) {
+    issues.push(
+      issueOf(
+        'HASH_DIGEST_LENGTH_MISMATCH',
+        [...basePath, 'root'],
+        `merkle entry root length ${commit.root.length} != ${expectedRootLen} for ${commit.alg}`,
+      ),
+    );
   }
 
   // `leaf_count` is REQUIRED and pinned to `1 .. 2^32 − 1`, compared as an
@@ -1226,14 +1102,16 @@ function checkMerkleCommit(commit: MerkleCommit, idx: number, issues: Validation
 // =============================================================================
 
 function checkSigEntry(entry: SigEntry, idx: number, issues: ValidationIssue[]): void {
-  // Path-2 `cose_key` private-material guard runs FIRST: a leaked private
-  // scalar must be named even when the COSE_Sign1 is also malformed.
+  // The `cose_key` checks that hold under any algorithm run FIRST: a leaked
+  // private scalar must be named even when the COSE_Sign1 is also malformed.
+  let coseKey: ReadonlyMap<unknown, unknown> | null = null;
   if (entry.cose_key !== undefined) {
-    const keyIssue = inspectCoseKey(entry.cose_key, idx);
-    if (keyIssue !== null) {
-      issues.push(keyIssue);
+    const inspected = inspectCoseKey(entry.cose_key, idx);
+    if (inspected.issue !== undefined) {
+      issues.push(inspected.issue);
       return;
     }
+    coseKey = inspected.key;
   }
 
   let cose: ReturnType<typeof decodeCoseSign1>;
@@ -1264,17 +1142,27 @@ function checkSigEntry(entry: SigEntry, idx: number, issues: ValidationIssue[]):
     return;
   }
 
-  // Signature-algorithm registry check (info severity — signatures are
-  // optional, so an unrecognised algorithm never fails the record alone).
+  // Signature-algorithm registry check (info severity: signatures are
+  // optional, so an unrecognised algorithm never fails the record alone). An
+  // absent `alg`, or one that is no integer, names no registered algorithm
+  // either.
   const alg = cose.protectedHeader.get(1);
   if (typeof alg !== 'number' || !KNOWN_SIG_ALG_IDS.has(alg)) {
     issues.push(
       issueOf(
         'SIGNATURE_UNSUPPORTED',
         ['sigs', idx],
-        `COSE_Sign1 protected alg ${String(alg)} not in {-8, -19}`,
+        `COSE_Sign1 protected alg (${typeof alg === 'string' ? 'a text identifier' : describeLabelValue(alg)}) is not -8 or -19`,
       ),
     );
+  } else if (coseKey !== null) {
+    // What an inline key must look like is the algorithm's business: the
+    // Ed25519 shape is asked only of a signature that names Ed25519.
+    const keyIssue = inspectEd25519CoseKey(coseKey, idx);
+    if (keyIssue !== null) {
+      issues.push(keyIssue);
+      return;
+    }
   }
 
   // Path-1 (32-byte protected-header `kid`) and path-2 (`cose_key` sidecar)
@@ -1295,62 +1183,137 @@ function checkSigEntry(entry: SigEntry, idx: number, issues: ValidationIssue[]):
   }
 }
 
-// COSE_Key inspector (path-2 `sigs[i].cose_key` blob). Two structural checks:
-//   1. Private-material guard (FIRST). COSE_Key label `-4` (the private
-//      scalar `d` for OKP / EC2 per RFC 9052 §7.1) → SIG_PRIVATE_KEY_LEAKED.
-//      Publishing a private key on the permanent ledger is catastrophic and
-//      irreversible, so this is a load-bearing producer-side preflight.
-//   2. Positive-shape guard: `kty = 1` (OKP), `crv = 6` (Ed25519), and a
-//      32-byte `-2` (x). Any failure → MALFORMED_SIG_COSE_SIGN1.
-function inspectCoseKey(keyBytes: Uint8Array, i: number): ValidationIssue | null {
+// A decoded header value for a message. An array or a map is only named:
+// turning one into text would run whatever `toString` entry the publisher gave it.
+function describeLabelValue(value: unknown): string {
+  if (value === undefined) return 'absent';
+  return typeof value === 'object' && value !== null
+    ? 'a byte string, array or map'
+    : String(value);
+}
+
+type CoseKeyInspection =
+  | { readonly key: ReadonlyMap<unknown, unknown>; readonly issue?: undefined }
+  | { readonly issue: ValidationIssue };
+
+function isCoseLabel(value: unknown): boolean {
+  return typeof value === 'number' || typeof value === 'bigint' || typeof value === 'string';
+}
+
+// The labels that hold private key material, by key type (label 1), from the
+// IANA COSE Key Type Parameters registry: RSA (3) carries the private exponent,
+// the primes and the CRT values under -3 to -12, a symmetric key (4) is its
+// own secret under -1, and an algorithm key pair (7) carries `priv` under -2.
+// OKP (1) and EC2 (2) carry the private scalar `d` under -4.
+const PRIVATE_KEY_LABELS_BY_KTY: ReadonlyMap<unknown, readonly number[]> = new Map([
+  [3, [-3, -4, -5, -6, -7, -8, -9, -10, -11, -12]],
+  [4, [-1]],
+  [7, [-2]],
+]);
+
+// Label -4 counts as private under every key type, also one that is absent,
+// unregistered or misshapen: a key that cannot be classified must not slip a
+// private scalar past the guard.
+function carriesPrivateKeyMaterial(key: ReadonlyMap<unknown, unknown>): number | null {
+  if (key.has(-4)) return -4;
+  for (const label of PRIVATE_KEY_LABELS_BY_KTY.get(key.get(1)) ?? []) {
+    if (key.has(label)) return label;
+  }
+  return null;
+}
+
+/**
+ * Whether the bytes of a `cose_key` hold private key material: the rule behind
+ * `SIG_PRIVATE_KEY_LEAKED`. Bytes that are not a canonical COSE_Key hold none.
+ */
+export function coseKeyHoldsPrivateMaterial(coseKey: Uint8Array): boolean {
+  let key: unknown;
+  try {
+    key = decodeCanonicalCbor(coseKey);
+  } catch {
+    return false;
+  }
+  return key instanceof Map && carriesPrivateKeyMaterial(key) !== null;
+}
+
+// COSE_Key inspector (path-2 `sigs[i].cose_key` blob): the checks that hold
+// whatever algorithm the signature names.
+//   1. Private-material guard (FIRST) → SIG_PRIVATE_KEY_LEAKED. Publishing a
+//      private key on the permanent ledger is catastrophic and irreversible,
+//      so this is a load-bearing producer-side preflight.
+//   2. Well-formedness (RFC 9052 section 7): a map whose labels are integers
+//      or text strings and that names its key type under label 1. Any failure
+//      → MALFORMED_SIG_COSE_SIGN1.
+function inspectCoseKey(keyBytes: Uint8Array, i: number): CoseKeyInspection {
+  const malformed = (message: string): CoseKeyInspection => ({
+    issue: issueOf('MALFORMED_SIG_COSE_SIGN1', ['sigs', i, 'cose_key'], message),
+  });
+
   let decoded: unknown;
   try {
     decoded = decodeCanonicalCbor(keyBytes);
   } catch (cause) {
-    return issueOf(
-      'MALFORMED_SIG_COSE_SIGN1',
-      ['sigs', i, 'cose_key'],
+    return malformed(
       `sigs[${i}].cose_key failed to decode as cbor<COSE_Key>: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
   }
 
-  // A COSE_Key map is int-keyed, so the canonical decoder surfaces it as a
-  // `Map`; a text-keyed look-alike arrives as a plain object and fails the
-  // label lookups below.
-  const getLabel = (label: number): unknown => {
-    if (decoded instanceof Map) return decoded.get(label);
-    return undefined;
-  };
-  const hasLabel = (label: number): boolean => {
-    if (decoded instanceof Map) return decoded.has(label);
-    return false;
-  };
+  // The canonical decoder returns a `Map` for a map with at least one key that
+  // is not text. A map of text keys alone arrives as a plain object: it has no
+  // integer label, so it can carry neither the private scalar nor a key type.
+  const key = decoded instanceof Map ? (decoded as ReadonlyMap<unknown, unknown>) : null;
 
-  if (hasLabel(-4)) {
-    return issueOf(
-      'SIG_PRIVATE_KEY_LEAKED',
-      ['sigs', i, 'cose_key'],
-      'cose_key carries COSE_Key private-key material (label -4, the OKP/EC2 private scalar d); publishing a private key on the permanent ledger is forbidden',
-    );
+  const privateLabel = key === null ? null : carriesPrivateKeyMaterial(key);
+  if (privateLabel !== null) {
+    return {
+      issue: issueOf(
+        'SIG_PRIVATE_KEY_LEAKED',
+        ['sigs', i, 'cose_key'],
+        `cose_key carries private key material (COSE_Key label ${privateLabel}); publishing a private key on the permanent ledger is forbidden`,
+      ),
+    };
   }
 
-  const kty = getLabel(1);
+  if (key === null) {
+    return malformed(`sigs[${i}].cose_key must be a COSE_Key map with a kty (label 1)`);
+  }
+  for (const label of key.keys()) {
+    if (!isCoseLabel(label)) {
+      return malformed(`sigs[${i}].cose_key COSE_Key labels must be integers or text strings`);
+    }
+  }
+  if (!isCoseLabel(key.get(1))) {
+    return malformed(
+      `sigs[${i}].cose_key COSE_Key kty (label 1) must be an integer or a text string; got ${describeLabelValue(key.get(1))}`,
+    );
+  }
+  return { key };
+}
+
+// The shape an Ed25519 signature needs from its inline key: `kty = 1` (OKP),
+// `crv = 6` (Ed25519), and a 32-byte `-2` (x). Asked only when the signature
+// names an Ed25519 algorithm. Any failure → MALFORMED_SIG_COSE_SIGN1.
+function inspectEd25519CoseKey(
+  key: ReadonlyMap<unknown, unknown>,
+  i: number,
+): ValidationIssue | null {
+  const kty = key.get(1);
   if (kty !== 1) {
     return issueOf(
       'MALFORMED_SIG_COSE_SIGN1',
       ['sigs', i, 'cose_key'],
-      `sigs[${i}].cose_key COSE_Key kty (label 1) must be 1 (OKP); got ${String(kty)}`,
+      `sigs[${i}].cose_key COSE_Key kty (label 1) must be 1 (OKP); got ${typeof kty === 'string' ? 'a text identifier' : describeLabelValue(kty)}`,
     );
   }
-  const crv = getLabel(-1);
+  const crv = key.get(-1);
   if (crv !== 6) {
     return issueOf(
       'MALFORMED_SIG_COSE_SIGN1',
       ['sigs', i, 'cose_key'],
-      `sigs[${i}].cose_key COSE_Key crv (label -1) must be 6 (Ed25519); got ${String(crv)}`,
+      `sigs[${i}].cose_key COSE_Key crv (label -1) must be 6 (Ed25519); got ${typeof crv === 'string' ? 'a text identifier' : describeLabelValue(crv)}`,
     );
   }
-  const x = getLabel(-2);
+  const x = key.get(-2);
   if (!(x instanceof Uint8Array) || x.length !== 32) {
     const got = x instanceof Uint8Array ? `${x.length}-byte bstr` : typeof x;
     return issueOf(
@@ -1367,14 +1330,13 @@ function inspectCoseKey(keyBytes: Uint8Array, i: number): ValidationIssue | null
 // =============================================================================
 
 function checkCrit(
-  record: PoeRecord,
-  decodedTopKeys: ReadonlySet<string>,
+  crit: readonly unknown[],
+  topLevelKeys: ReadonlySet<string>,
   supportedCriticalExtensions: ReadonlySet<string>,
   issues: ValidationIssue[],
 ): void {
-  if (!Array.isArray(record.crit)) return;
   // `crit` has `1*` cardinality: an empty array is a malformed shape.
-  if (record.crit.length === 0) {
+  if (crit.length === 0) {
     issues.push(
       issueOf(
         'SCHEMA_TYPE_MISMATCH',
@@ -1385,17 +1347,17 @@ function checkCrit(
     return;
   }
   const seen = new Set<string>();
-  for (let i = 0; i < record.crit.length; i++) {
-    const critName = record.crit[i]!;
+  for (const [i, critName] of crit.entries()) {
+    if (typeof critName !== 'string') continue;
     let reason: string | null = null;
     if (TOP_LEVEL_BASE_KEYS.has(critName)) {
       reason = `'${critName}' is a base key and MUST NOT appear in crit[]`;
     } else if (!isExtensionKey(critName)) {
-      reason = `'${critName}' does not match the extension-key form (^x-.+ or ^[a-z]+-.+, no control characters)`;
-    } else if (!decodedTopKeys.has(critName)) {
-      reason = `'${critName}' is named in crit but absent from the record map`;
+      reason = `${quoteForMessage(critName)} does not match the extension-key form (^x-.+ or ^[a-z]+-.+, no control characters)`;
+    } else if (!topLevelKeys.has(critName)) {
+      reason = `${quoteForMessage(critName)} is named in crit but absent from the record map`;
     } else if (seen.has(critName)) {
-      reason = `'${critName}' appears more than once in crit[]`;
+      reason = `${quoteForMessage(critName)} appears more than once in crit[]`;
     }
     seen.add(critName);
     if (reason !== null) {
@@ -1410,197 +1372,11 @@ function checkCrit(
         issueOf(
           'EXTENSION_UNSUPPORTED_CRITICAL',
           ['crit', i],
-          `crit lists extension '${critName}' that this validator does not implement`,
+          `crit lists extension ${quoteForMessage(critName)} that this validator does not implement`,
         ),
       );
     }
   }
-}
-
-function topLevelKeysOf(decoded: unknown): Set<string> {
-  if (decoded === null || typeof decoded !== 'object') return new Set();
-  if (decoded instanceof Map) {
-    const out = new Set<string>();
-    for (const k of decoded.keys()) {
-      if (typeof k === 'string') out.add(k);
-    }
-    return out;
-  }
-  return new Set(Object.keys(decoded as Record<string, unknown>));
-}
-
-// =============================================================================
-// Label 309 CID profile
-// =============================================================================
-//
-// Accept CIDv0 (`Qm` prefix, 46-char base58btc, sha2-256 multihash) and
-// CIDv1 (multibase prefix + version 0x01 + codec + multihash) per the
-// closed profile:
-//   - Multibase: b, B, f, F, z
-//   - Multicodec: 0x55 (raw), 0x70 (dag-pb), 0x71 (dag-cbor)
-//   - Multihash: 0x12 (sha2-256, 32 B), 0xb220 (blake2b-256, 32 B)
-//
-// Returns true iff the CID conforms to the Label 309 profile.
-
-const ACCEPTED_CIDV1_MULTIBASE: ReadonlySet<string> = new Set(['b', 'B', 'f', 'F', 'z']);
-
-const ACCEPTED_MULTICODECS: ReadonlySet<number> = new Set([0x55, 0x70, 0x71]);
-
-// Multihash table: code → digest length (bytes).
-const ACCEPTED_MULTIHASHES: ReadonlyMap<number, number> = new Map([
-  [0x12, 32],
-  [0xb220, 32],
-]);
-
-export function validateCidProfile(cid: string): boolean {
-  if (cid.length === 0) return false;
-  // CIDv0: a base58btc-encoded sha2-256 multihash. Decode the WHOLE string
-  // and verify the multihash prefix (0x12 = sha2-256, 0x20 = 32-byte digest)
-  // and total length (34 bytes); a `Qm` prefix alone is not sufficient.
-  if (cid.startsWith('Qm')) {
-    let decoded: Uint8Array;
-    try {
-      decoded = decodeBase58btc(cid);
-    } catch {
-      return false;
-    }
-    return decoded.length === 34 && decoded[0] === 0x12 && decoded[1] === 0x20;
-  }
-  // CIDv1: multibase + binary CID body.
-  const mbPrefix = cid[0]!;
-  if (!ACCEPTED_CIDV1_MULTIBASE.has(mbPrefix)) return false;
-  let bytes: Uint8Array;
-  try {
-    bytes = decodeMultibase(mbPrefix, cid.slice(1));
-  } catch {
-    return false;
-  }
-  if (bytes.length < 4) return false;
-  // CIDv1 layout: <version varint> <multicodec varint> <multihash>
-  const versionParse = readVarint(bytes, 0);
-  if (versionParse === null || versionParse.value !== 1) return false;
-  const codecParse = readVarint(bytes, versionParse.next);
-  if (codecParse === null) return false;
-  if (!ACCEPTED_MULTICODECS.has(codecParse.value)) return false;
-  const mhParse = readVarint(bytes, codecParse.next);
-  if (mhParse === null) return false;
-  const lenParse = readVarint(bytes, mhParse.next);
-  if (lenParse === null) return false;
-  const digestLen = lenParse.value;
-  const expectedLen = ACCEPTED_MULTIHASHES.get(mhParse.value);
-  if (expectedLen === undefined || digestLen !== expectedLen) return false;
-  if (lenParse.next + digestLen !== bytes.length) return false;
-  return true;
-}
-
-function readVarint(bytes: Uint8Array, start: number): { value: number; next: number } | null {
-  let value = 0;
-  let shift = 0;
-  let i = start;
-  while (i < bytes.length) {
-    const b = bytes[i]!;
-    value |= (b & 0x7f) << shift;
-    i++;
-    if ((b & 0x80) === 0) return { value, next: i };
-    shift += 7;
-    if (shift > 28) return null; // overflow guard; the profile uses ≤ 16-bit codes
-  }
-  return null;
-}
-
-// Multibase decoders for the closed set the CID profile admits.
-//
-// The body is decoded VERBATIM against the case the prefix advertises — never
-// case-folded. RFC 4648 base32/base16 each have a distinct lower- and
-// upper-case multibase prefix (`b`/`B`, `f`/`F`); a body whose case disagrees
-// with its prefix is not a canonical CID and is rejected, not silently folded
-// into the advertised case.
-function decodeMultibase(prefix: string, body: string): Uint8Array {
-  switch (prefix) {
-    case 'b':
-      return decodeBase32(body, 'rfc4648-lower');
-    case 'B':
-      return decodeBase32(body, 'rfc4648-upper');
-    case 'f':
-      return decodeBase16(body, 'lower');
-    case 'F':
-      return decodeBase16(body, 'upper');
-    case 'z':
-      return decodeBase58btc(body);
-    default:
-      throw new Error(`unsupported multibase prefix ${prefix}`);
-  }
-}
-
-const BASE16_LOWER = '0123456789abcdef';
-const BASE16_UPPER = '0123456789ABCDEF';
-
-function decodeBase16(s: string, variant: 'lower' | 'upper'): Uint8Array {
-  if (s.length % 2 !== 0) throw new Error('base16: odd-length');
-  const alphabet = variant === 'lower' ? BASE16_LOWER : BASE16_UPPER;
-  const out = new Uint8Array(s.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    const hi = alphabet.indexOf(s[i * 2]!);
-    const lo = alphabet.indexOf(s[i * 2 + 1]!);
-    if (hi < 0 || lo < 0) throw new Error(`base16: non-hex char at ${i * 2}`);
-    out[i] = (hi << 4) | lo;
-  }
-  return out;
-}
-
-const BASE32_RFC4648_LOWER = 'abcdefghijklmnopqrstuvwxyz234567';
-const BASE32_RFC4648_UPPER = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-
-function decodeBase32(s: string, variant: 'rfc4648-lower' | 'rfc4648-upper'): Uint8Array {
-  const alphabet = variant === 'rfc4648-lower' ? BASE32_RFC4648_LOWER : BASE32_RFC4648_UPPER;
-  // Multibase strips padding per spec; accept either form for robustness.
-  const trimmed = s.replace(/=+$/, '');
-  const out: number[] = [];
-  let buf = 0;
-  let bits = 0;
-  for (const ch of trimmed) {
-    const idx = alphabet.indexOf(ch);
-    if (idx < 0) throw new Error(`base32: invalid char '${ch}'`);
-    buf = (buf << 5) | idx;
-    bits += 5;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push((buf >> bits) & 0xff);
-    }
-  }
-  return Uint8Array.from(out);
-}
-
-const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
-
-function decodeBase58btc(s: string): Uint8Array {
-  if (s.length === 0) return new Uint8Array(0);
-  let zeros = 0;
-  while (zeros < s.length && s[zeros] === '1') zeros++;
-  const size = Math.floor(((s.length - zeros) * 733) / 1000) + 1;
-  const b256 = new Uint8Array(size);
-  let length = 0;
-  for (let i = zeros; i < s.length; i++) {
-    const ch = s[i]!;
-    const carryIdx = BASE58_ALPHABET.indexOf(ch);
-    if (carryIdx < 0) throw new Error(`base58: invalid char '${ch}'`);
-    let carry = carryIdx;
-    let k = 0;
-    for (let j = size - 1; (carry !== 0 || k < length) && j >= 0; j--, k++) {
-      carry += 58 * b256[j]!;
-      b256[j] = carry % 256;
-      carry = Math.floor(carry / 256);
-    }
-    length = k;
-  }
-  let it = size - length;
-  while (it < size && b256[it] === 0) it++;
-  const out = new Uint8Array(zeros + (size - it));
-  let j = zeros;
-  while (it < size) {
-    out[j++] = b256[it++]!;
-  }
-  return out;
 }
 
 // Hex rendering for byte-equality keys (the duplicate-KEM-material set).

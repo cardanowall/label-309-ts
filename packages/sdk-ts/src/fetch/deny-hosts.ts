@@ -1,66 +1,96 @@
-// Public denyHostsFetch surface — thin adapter over the canonical
-// fetchOutbound primitive in ./fetch-outbound.ts.
+// The deny list: hosts a run must never contact.
+//
+// It is a filter on names and IP literals as they are written in a URL. It
+// does not resolve names, so it cannot see where a name points: keeping a
+// verifier away from an internal network takes a resolver-level control
+// outside this package.
+//
+// Every spelling of a host is reduced to one canonical form before it is
+// compared, so `2130706433`, `0x7f.1` and `[::ffff:7f00:1]` are all the host
+// `127.0.0.1`, and a name is compared in its ASCII (punycode) form.
 
-import {
-  DenyHostError,
-  type FetchOutbound,
-  type FetchOutboundOptions,
-  type HttpCallRecord,
-  type HttpMethod,
-  UnsupportedMethodError,
-  UnsupportedProtocolError,
-  wrapFetchOutbound,
-} from './fetch-outbound';
+/**
+ * The loopback entries every run should deny. A deployment adds the hosts it
+ * must stay independent of (its own gateway, its own viewer).
+ */
+export const DENY_HOSTS_DEFAULT: ReadonlyArray<string> = ['localhost', '127.0.0.1'];
 
-export { DenyHostError, UnsupportedMethodError, UnsupportedProtocolError };
+const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
-export type HttpCall = HttpCallRecord;
+/**
+ * The canonical form of a host: lower case, without brackets and without one
+ * trailing dot, an IPv4 address in dotted decimal whatever notation it was
+ * written in, an IPv6 address compressed, an IPv4-mapped IPv6 address as the
+ * IPv4 address it stands for. A text that is no host comes back lower-cased.
+ */
+export function canonicalHost(host: string): string {
+  const bare = host.trim().replace(/^\[(.*)\]$/, '$1');
+  let parsed: string;
+  try {
+    // The URL parser knows every notation of an address and the ASCII form of
+    // an international name.
+    parsed = new URL(`http://${bare.includes(':') ? `[${bare}]` : bare}/`).hostname;
+  } catch {
+    return bare.replace(/\.$/, '').toLowerCase();
+  }
+  const name = parsed.replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  return name.includes(':') ? (ipv4FromMappedIpv6(name) ?? name) : name;
+}
 
-export type DenyHostsFetchOptions = {
-  readonly denyHosts: readonly string[];
-  readonly audit: HttpCall[];
-  readonly purpose: HttpCall['purpose'];
-  readonly fetchImpl?: typeof fetch;
-};
+// `::ffff:7f00:1` as the URL parser writes an IPv4-mapped address.
+function ipv4FromMappedIpv6(address: string): string | null {
+  const match = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(address);
+  if (match === null) return null;
+  const high = parseInt(match[1]!, 16);
+  const low = parseInt(match[2]!, 16);
+  return `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`;
+}
 
-export async function denyHostsFetch(
-  url: string,
-  init: RequestInit | undefined,
-  opts: DenyHostsFetchOptions,
-): Promise<Response> {
-  // Forward the raw method so the canonical wrap surfaces
-  // UnsupportedMethodError instead of silently rewriting to GET.
-  const rawMethod = (init?.method ?? 'GET') as HttpMethod;
-  const headers = init?.headers as Record<string, string> | undefined;
-  const bodyValue = init?.body;
-  const body: string | undefined = typeof bodyValue === 'string' ? bodyValue : undefined;
-  const fetchImpl: typeof fetch = opts.fetchImpl ?? globalThis.fetch;
+function isLoopbackIpv4(host: string): boolean {
+  const match = IPV4.exec(host);
+  return match !== null && match[1] === '127';
+}
 
-  const innerOpts: FetchOutboundOptions = headers
-    ? body !== undefined
-      ? { method: rawMethod, purpose: opts.purpose, headers, body }
-      : { method: rawMethod, purpose: opts.purpose, headers }
-    : body !== undefined
-      ? { method: rawMethod, purpose: opts.purpose, body }
-      : { method: rawMethod, purpose: opts.purpose };
+// What an entry of `localhost` stands for besides the name itself: its
+// subdomains, the loopback and unspecified addresses of both families, and the
+// link-local address cloud platforms serve instance metadata on.
+function isLocalTarget(host: string): boolean {
+  return (
+    host.endsWith('.localhost') ||
+    isLoopbackIpv4(host) ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::' ||
+    host === '169.254.169.254'
+  );
+}
 
-  let storedResponse: Response | null = null;
-  const inner: FetchOutbound = async (innerUrl, innerOptsArg) => {
-    const t0 = Date.now();
-    const reqInit: RequestInit = { method: innerOptsArg.method };
-    if (innerOptsArg.headers) reqInit.headers = { ...innerOptsArg.headers };
-    if (innerOptsArg.body !== undefined) reqInit.body = innerOptsArg.body;
-    const response = await fetchImpl(innerUrl, reqInit);
-    storedResponse = response;
-    const buf = await response.clone().arrayBuffer();
-    return {
-      status: response.status,
-      bytes: new Uint8Array(buf),
-      durationMs: Date.now() - t0,
-    };
-  };
+/**
+ * Whether `host` is on the deny list.
+ *
+ * An entry is a host name or an IP literal in any spelling, or `*.name` for
+ * every subdomain of `name` (the name itself is a separate entry). The entry
+ * `localhost` also covers `*.localhost`, 127.0.0.0/8, `0.0.0.0`, `::1`, `::`
+ * and `169.254.169.254`; the entry `127.0.0.1` covers 127.0.0.0/8.
+ */
+export function matchesDenyList(host: string, denyHosts: ReadonlyArray<string>): boolean {
+  const target = canonicalHost(host);
+  for (const entry of denyHosts) {
+    if (entry.startsWith('*.')) {
+      if (target.endsWith(`.${canonicalHost(entry.slice(2))}`)) return true;
+      continue;
+    }
+    const denied = canonicalHost(entry);
+    if (target === denied) return true;
+    if (denied === 'localhost' && isLocalTarget(target)) return true;
+    if (denied === '127.0.0.1' && isLoopbackIpv4(target)) return true;
+  }
+  return false;
+}
 
-  const wrapped = wrapFetchOutbound(inner, opts.audit, { denyHosts: opts.denyHosts });
-  await wrapped(url, innerOpts);
-  return storedResponse!;
+/** The host of `url` when it is on the deny list, otherwise `null`. */
+export function deniedHostOf(url: string, denyHosts: ReadonlyArray<string>): string | null {
+  if (denyHosts.length === 0) return null;
+  const host = new URL(url).hostname;
+  return matchesDenyList(host, denyHosts) ? canonicalHost(host) : null;
 }

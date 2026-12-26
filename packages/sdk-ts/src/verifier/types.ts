@@ -2,19 +2,21 @@
 //
 // The verifier is service-independent: it depends only on the caller-supplied
 // Cardano / Arweave / IPFS gateway chains and a `denyHosts` policy. Every
-// outbound network call routes through `fetchOutbound` (the single recording
-// egress point) and lands in `VerifyReport.auditTrail` for audit.
+// outbound network call goes through the recording egress and lands in
+// `VerifyReport.auditTrail`.
 //
 // `VerifyReport` implements the normative report contract: the required key
 // set, the verdict / exit-code enums, the per-claim `contentCheck` states,
 // and the audit-trail entry shape are all pinned by the published
-// verify-report JSON Schema. The schema is a minimum — this implementation
-// adds informational fields (`record`, `signatures`, transaction
-// description) on top of it.
+// verify-report JSON Schema. The schema is a minimum: this implementation
+// adds informational fields (`record`, `signatures`, `chainFactSources`, the
+// transaction description) on top of it.
 
 import type { PoeRecord, ValidationIssue } from '@cardanowall/poe-standard';
 
-import type { FetchOutbound, HttpCallRecord } from '../fetch/fetch-outbound';
+import type { HttpCallRecord } from '../fetch/egress';
+import type { VerifyLimits } from '../fetch/limits';
+import type { FetchOutbound } from '../fetch/transport';
 
 // -----------------------------------------------------------------------------
 // Verdict / exit code
@@ -62,15 +64,12 @@ export const PROFILE_RANK: Readonly<Record<Profile, number>> = Object.freeze({
 });
 
 // -----------------------------------------------------------------------------
-// FetchOutbound (the verifier's only network egress point)
+// Network layer (re-exported so one import serves a caller of the verifier)
 // -----------------------------------------------------------------------------
 
-export type {
-  FetchOutbound,
-  FetchOutboundOptions,
-  FetchOutboundResult,
-  HttpCallRecord,
-} from '../fetch/fetch-outbound';
+export type { HttpCallRecord } from '../fetch/egress';
+export type { VerifyLimits } from '../fetch/limits';
+export type { FetchOutbound, FetchOutboundOptions, FetchOutboundResult } from '../fetch/transport';
 
 // -----------------------------------------------------------------------------
 // Verifier issue surface — re-exports the validator's `ValidationIssue` so
@@ -96,95 +95,156 @@ export type { ValidationIssue } from '@cardanowall/poe-standard';
 // WRONG_DECRYPTION_INPUT_SHAPE.
 
 export type DecryptionCredential =
-  | { readonly recipientSecretKey: Uint8Array }
-  | { readonly passphrase: string };
+  { readonly recipientSecretKey: Uint8Array } | { readonly passphrase: string };
 
 // -----------------------------------------------------------------------------
-// VerifyTx input
+// Inputs
 // -----------------------------------------------------------------------------
+//
+// Both entry points check their whole input before anything else happens and
+// throw `VerifierInputError` for a value they cannot work with, so a bad
+// argument is never reported as a statement about a record.
 
-export interface VerifyTxInput {
-  readonly txHash: string; // lowercase hex, no 0x prefix
-  readonly profile?: Profile; // default 'recipient-sealed' (full pipeline)
-  readonly cardanoGatewayChain?: ReadonlyArray<string>; // Koios-compatible URLs, in order
-  readonly blockfrostProjectId?: string; // enables Blockfrost fallback
+export type CardanoNetwork = 'mainnet' | 'preprod';
+
+/**
+ * Called with the plaintext of a sealed item once it was decrypted AND its
+ * hashes matched the record, before the run goes on to the next item. The run
+ * waits for it; when it throws or rejects, the run ends with that error. It
+ * is never called for any other outcome, and the report never carries
+ * plaintext.
+ */
+export type OnPlaintext = (itemIndex: number, plaintext: Uint8Array) => void | Promise<void>;
+
+/** How far a run is with the bytes of one claim. */
+export interface VerifyProgress {
+  /** The claim the bytes belong to: `items[index]`, its ciphertext included, or `merkle[index]`. */
+  readonly claim: 'items' | 'merkle';
+  readonly index: number;
+  /** The bytes received from the source that is being read. It starts again at another source. */
+  readonly received: number;
+  /** The size that source announced, when it announced one. */
+  readonly total?: number;
+  /** The gateway that is being read. */
+  readonly gateway: string;
+}
+
+/**
+ * Called after each piece of a content body the run reads: never for an
+ * explorer answer, a redirect or supplied bytes, and never after the run
+ * ended. When it throws, the run ends with that error. It changes nothing in
+ * the report.
+ */
+export type OnProgress = (progress: VerifyProgress) => void;
+
+/** What the two entry points have in common. */
+export interface VerifyOptions {
+  /** The conformance profile to verify under. Default `recipient-sealed`. */
+  readonly profile?: Profile;
+  /**
+   * The network the run verifies. A transaction of another network is not
+   * found on this one. It also fixes the network byte recomputed for
+   * wallet-path signature addresses. Default `mainnet`.
+   */
+  readonly cardanoNetwork?: CardanoNetwork;
+  /** Blocks a transaction must be deep before its record is final. Default 15. */
+  readonly confirmationDepthThreshold?: number;
+  /** Arweave gateway base addresses, asked in order. */
   readonly arweaveGatewayChain?: ReadonlyArray<string>;
+  /**
+   * IPFS gateway base addresses, asked in order. There is no default: a run
+   * without one declines every `ipfs://` URI.
+   */
   readonly ipfsGatewayChain?: ReadonlyArray<string>;
-  readonly confirmationDepthThreshold?: number; // default 15; deployment policy
-  readonly denyHosts?: ReadonlyArray<string>; // service-independence guard
-  // Master content-fetch switch (default true). When `false`, every outbound
-  // content fetch — item URIs, Merkle leaves-lists, and ciphertext alike — is
-  // suppressed, so a record renders offline from the chain-resolved CBOR
-  // alone with the affected content claims reported `not_checked`.
-  // Caller-supplied out-of-band bytes (`ciphertextBytes`, `merkleLeaves`) are
-  // still verified: they require no egress and are attributable by
-  // definition.
+  /**
+   * Hosts the run must not contact (see `matchesDenyList`). A filter on names
+   * and IP literals: it does not resolve names. Nothing is sent to a listed
+   * host, and a run that is set up to use one is `failed` with
+   * `SERVICE_INDEPENDENCE_VIOLATION`. A listed explorer ends the run before
+   * any explorer is asked. A listed storage gateway does not: it is reported
+   * at each URI it would have served, and the other gateways and claims are
+   * checked all the same.
+   */
+  readonly denyHosts?: ReadonlyArray<string>;
+  /**
+   * Whether content may be fetched (default true). When false, no item
+   * content, leaves-list or ciphertext is fetched and those claims are
+   * reported `not_checked`; bytes supplied through `ciphertextBytes` and
+   * `merkleLeaves` are still verified.
+   */
   readonly fetchContent?: boolean;
-  // Per-URI fetch ceiling in bytes, enforced incrementally during streaming.
-  // Deployment policy, not a wire rule: a fetch that reaches the ceiling is
-  // aborted and surfaced as CONTENT_FETCH_LIMIT_EXCEEDED (network/policy
-  // class — a statement about the verifier, never about the record).
-  readonly maxFetchBytes?: number;
-  // The decryption keyring (see DecryptionCredential). Non-empty ⇒ the run is
-  // a RECIPIENT verifier: the structural validator runs in the
-  // 'recipient_or_strict' role and sealed decryption is attempted.
+  /** How long the run waits and how much it reads. */
+  readonly limits?: VerifyLimits;
+  /**
+   * Aborting it ends the run: the run rejects with the signal's reason and
+   * never with a report, every request in flight is closed, and no further
+   * one is made. A run whose signal is already aborted makes none at all.
+   */
+  readonly signal?: AbortSignal;
+  /**
+   * The decryption keyring (see DecryptionCredential). With a keyring, and
+   * under the `recipient-sealed` profile, the run is a recipient verifier.
+   */
   readonly decryption?: ReadonlyArray<DecryptionCredential>;
-  // Out-of-band ciphertext bytes for `enc`-bearing items, keyed by item
-  // index. Takes precedence over `items[i].uris[]` (no fetch is issued) and
-  // counts as attributable for the integrity/attribution split.
+  /**
+   * Ciphertext of sealed items, by item index. Supplied bytes are used instead
+   * of the item's URIs and count as attributable.
+   */
   readonly ciphertextBytes?: Readonly<Record<number, Uint8Array>>;
-  // Out-of-band Merkle leaves-list bytes keyed by `record.merkle[i]` index.
-  // CBOR is the normative wire form. Attributable by definition.
+  /** Leaves-list documents, by `merkle[]` index. Used instead of the URIs; attributable. */
   readonly merkleLeaves?: Readonly<Record<number, Uint8Array>>;
-  // The network the configured explorer chain serves. Drives the report's
-  // `network` identifier and the expected network-header byte recomputed for
-  // wallet-path signature addresses — never echoed from the record body,
-  // which carries no network value. Defaults to 'mainnet'.
-  readonly cardanoNetwork?: 'mainnet' | 'preprod';
-  // Injected for tests; defaults to the canonical egress primitive.
+  readonly onPlaintext?: OnPlaintext;
+  readonly onProgress?: OnProgress;
+  /** A transport to use instead of the platform's `fetch`. */
   readonly fetchOutbound?: FetchOutbound;
 }
 
+/** The explorers a run reads a transaction from. */
+export interface ExplorerOptions {
+  /**
+   * Koios-compatible base addresses, asked in order. Default: the public
+   * Koios endpoint of the network.
+   */
+  readonly cardanoGatewayChain?: ReadonlyArray<string>;
+  /** Adds the Blockfrost endpoint of the network after the Koios chain. */
+  readonly blockfrostProjectId?: string;
+  /**
+   * How many explorers must serve the transaction and agree on its block
+   * time and slot. Default 1.
+   */
+  readonly minExplorers?: number;
+}
+
+export interface VerifyTxInput extends VerifyOptions, ExplorerOptions {
+  /** 64 hex characters, in either case. */
+  readonly txHash: string;
+}
+
 // -----------------------------------------------------------------------------
-// Sibling entry point: caller-supplied record bytes + block-info tuple
+// Sibling entry point: caller-supplied record bytes and chain facts
 // -----------------------------------------------------------------------------
 //
-// Runs the same pipeline from the structural-validator step onward — the path
+// Runs the same pipeline from the structural-validator step onward: the path
 // a server-rendered viewer uses to display on-chain data without a
-// render-time chain fetch. The caller vouches that `metadataCbor` is the
-// reassembled label-309 record body of a real transaction and supplies the
-// explorer-asserted block-info tuple the chain fetch would have produced.
+// render-time chain fetch. The chain facts are the caller's word and are
+// reported as such (`chainFactSources[0].source` is `caller`).
 
-export interface VerifyResolvedInput {
+export interface VerifyResolvedInput extends VerifyOptions {
   readonly txHash: string;
-  // The reassembled canonical record-body bytes (the chunk-array transport
-  // already concatenated). NOT re-derived from `txCbor`.
+  /** The reassembled record body: the label 309 chunk array already concatenated. */
   readonly metadataCbor: Uint8Array;
-  // Explorer-asserted confirmation depth in blocks (tip − block + 1; a tx in
-  // the tip block has depth exactly 1). Must be an integer >= 1 — a smaller
-  // value is impossible for a transaction in a block and is rejected as a
-  // caller-input error (RangeError), never folded into a report outcome.
+  /** Depth in blocks, at least 1: a transaction in the tip block has depth 1. */
   readonly confirmationDepth: number;
-  // POSIX seconds UTC of the slot of the including block.
+  /** POSIX seconds UTC of the slot of the including block. */
   readonly blockTime: number;
   readonly blockSlot?: number;
-  // Raw on-chain transaction CBOR. When supplied, the report also carries the
-  // transaction-level description (txWitnesses, txSummary, metadataLabels);
-  // the label-309 record is always taken from `metadataCbor`.
+  /**
+   * The raw transaction. When given, it is bound to `txHash` and must carry
+   * `metadataCbor` under label 309, and the report describes the transaction
+   * (witnesses, summary, metadata labels). Without it nothing binds the
+   * record body to the transaction.
+   */
   readonly txCbor?: Uint8Array;
-  readonly network?: string;
-  readonly cardanoNetwork?: 'mainnet' | 'preprod';
-  readonly profile?: Profile;
-  readonly confirmationDepthThreshold?: number;
-  readonly arweaveGatewayChain?: ReadonlyArray<string>;
-  readonly ipfsGatewayChain?: ReadonlyArray<string>;
-  readonly fetchOutbound?: FetchOutbound;
-  readonly denyHosts?: ReadonlyArray<string>;
-  readonly fetchContent?: boolean;
-  readonly maxFetchBytes?: number;
-  readonly decryption?: ReadonlyArray<DecryptionCredential>;
-  readonly ciphertextBytes?: Readonly<Record<number, Uint8Array>>;
-  readonly merkleLeaves?: Readonly<Record<number, Uint8Array>>;
 }
 
 // -----------------------------------------------------------------------------
@@ -228,6 +288,7 @@ export interface MerkleReportEntry {
 
 export type SignatureVerdict = 'valid' | 'invalid' | 'unsupported' | 'unresolved';
 export type SignatureFailureReason =
+  | 'SIG_PRIVATE_KEY_LEAKED'
   | 'MALFORMED_SIG_COSE_SIGN1'
   | 'SIGNATURE_UNSUPPORTED'
   | 'SIGNER_KEY_UNRESOLVED'
@@ -274,11 +335,38 @@ export interface VerifyTxSummary {
   readonly outputs: ReadonlyArray<VerifyTxOutput>;
   readonly total_output_lovelace: string; // decimal string
   readonly script_witness_count: number;
-  readonly invalid_before?: number;
-  readonly invalid_hereafter?: number;
+  // Slots. One above 2^53 - 1 is a decimal string.
+  readonly invalid_before?: number | string;
+  readonly invalid_hereafter?: number | string;
   readonly required_signer_key_hashes?: ReadonlyArray<string>;
   readonly network_id?: number;
 }
+
+// -----------------------------------------------------------------------------
+// Chain facts
+// -----------------------------------------------------------------------------
+//
+// Depth, block time and slot are not bound by the transaction hash: somebody
+// states them. The report names who.
+
+export interface ExplorerChainFacts {
+  readonly source: 'explorer';
+  readonly provider: 'koios' | 'blockfrost';
+  /** The base address the explorer was asked at. */
+  readonly url: string;
+  readonly confirmationDepth: number;
+  readonly block_time: number;
+  readonly block_slot: number;
+}
+
+export interface CallerChainFacts {
+  readonly source: 'caller';
+  readonly confirmationDepth: number;
+  readonly block_time: number;
+  readonly block_slot?: number;
+}
+
+export type ChainFactSource = ExplorerChainFacts | CallerChainFacts;
 
 // -----------------------------------------------------------------------------
 // VerifyReport
@@ -314,6 +402,10 @@ export interface VerifyReport {
   // "this content existed on or before T".
   readonly block_time?: number;
   readonly block_slot?: number;
+  // Who stated the chain facts above: every explorer that served them, in the
+  // order asked, or the caller of `verifyResolved`. Absent when nothing
+  // resolved.
+  readonly chainFactSources?: ReadonlyArray<ChainFactSource>;
 
   // ── Implementation extras (the schema is an open map) ────────────────────
   readonly txHash: string;
@@ -325,5 +417,7 @@ export interface VerifyReport {
   // passed).
   readonly txWitnesses?: ReadonlyArray<VerifyTxWitness>;
   readonly txSummary?: VerifyTxSummary;
-  readonly metadataLabels?: ReadonlyArray<number>; // ascending; all aux metadata labels
+  // Ascending; every metadata label of the transaction. One above 2^53 - 1 is a
+  // decimal string.
+  readonly metadataLabels?: ReadonlyArray<number | string>;
 }

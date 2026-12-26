@@ -9,23 +9,39 @@
 //     "tree_alg":   "rfc9162-sha256",
 //     "root":       bytes .size 32,
 //     "leaves":     [ + bytes .size 32 ],
-//     "leaf_count": uint,
+//     "leaf_count": 1..4294967295,
 //     ? "leaf_alg": tstr,
 //   }
 //
 // Canonical ordering is bytewise-lexicographic on encoded map keys (RFC 8949
-// §4.2.1) so the wire-key order is fixed by `cde:true` regardless of insertion
+// §4.2.1) so the wire-key order is fixed regardless of insertion
 // order: root (4B) < format (6B) < leaves (6B) < leaf_alg (8B) < tree_alg (8B)
 // < leaf_count (10B).
 
 import { decodeCanonicalCbor, encodeCanonicalCbor } from '../cbor/canonical';
+import { decodedMapEntries } from '../cbor/decoded-map';
+import { assertDeterministicStructure } from '../cbor/structure';
 import { compareCt } from '../util/compare-ct';
 import { merkleSha2256Root } from '../hash/merkle-sha2-256';
 
 export const LEAVES_LIST_FORMAT_V1 = 'cardano-poe-merkle-leaves-v1' as const;
 const TREE_ALG_RFC9162 = 'rfc9162-sha256' as const;
 const DIGEST_LENGTH = 32;
+const MAX_LEAF_COUNT = 0xffff_ffff;
+/** What one leaf takes in the document: a two-byte head and the digest. */
+const ENCODED_LEAF_LENGTH = 34;
+/** The items a document may hold beside its leaves; the keys and fields are 13. */
+const ITEMS_BESIDE_LEAVES = 65_536;
 const REGISTERED_FORMATS = new Set<string>([LEAVES_LIST_FORMAT_V1]);
+// The document is a closed map: these keys and no others.
+const KEYS: ReadonlySet<unknown> = new Set([
+  'format',
+  'tree_alg',
+  'root',
+  'leaves',
+  'leaf_count',
+  'leaf_alg',
+]);
 
 export type MerkleLeavesListErrorCode =
   | 'SCHEMA_MERKLE_LEAVES_FORMAT_UNSUPPORTED'
@@ -35,8 +51,8 @@ export type MerkleLeavesListErrorCode =
 
 export class MerkleLeavesListError extends Error {
   readonly code: MerkleLeavesListErrorCode;
-  constructor(code: MerkleLeavesListErrorCode, message?: string) {
-    super(message ? `${code}: ${message}` : code);
+  constructor(code: MerkleLeavesListErrorCode, message?: string, options?: { cause?: unknown }) {
+    super(message ? `${code}: ${message}` : code, options);
     this.code = code;
     this.name = 'MerkleLeavesListError';
   }
@@ -97,20 +113,44 @@ export function encodeLeavesList(args: EncodeLeavesListArgs): Uint8Array {
   if (args.leafAlg !== undefined) {
     map['leaf_alg'] = args.leafAlg;
   }
-  return encodeCanonicalCbor(map as never);
+  try {
+    return encodeCanonicalCbor(map as never);
+  } catch (cause) {
+    // Only `leaf_alg` is free text; the other fields were checked above.
+    throw new MerkleLeavesListError(
+      'SCHEMA_MERKLE_LEAVES_MALFORMED',
+      `leaf_alg cannot be encoded: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+  }
 }
 
 export function decodeLeavesList(bytes: Uint8Array): DecodedLeavesList {
-  const decoded = decodeCanonicalCbor(bytes);
-  if (typeof decoded !== 'object' || decoded === null || Array.isArray(decoded)) {
+  let decoded: unknown;
+  try {
+    // The document comes from a gateway, and one of nothing but one-byte items
+    // would take gigabytes once decoded.
+    const maxItems = ITEMS_BESIDE_LEAVES + Math.floor(bytes.length / ENCODED_LEAF_LENGTH);
+    if (bytes.length > maxItems) assertDeterministicStructure(bytes, maxItems);
+    decoded = decodeCanonicalCbor(bytes);
+  } catch (cause) {
+    throw new MerkleLeavesListError(
+      'SCHEMA_MERKLE_LEAVES_MALFORMED',
+      `leaves-list is not canonical CBOR: ${cause instanceof Error ? cause.message : String(cause)}`,
+      { cause },
+    );
+  }
+  const map = decodedMapEntries(decoded);
+  if (map === null) {
     throw new MerkleLeavesListError(
       'SCHEMA_MERKLE_LEAVES_MALFORMED',
       'leaves-list MUST be a CBOR map',
     );
   }
-  const m = decoded as Record<string, unknown>;
 
-  const format = m['format'];
+  // The format comes first: under a format this reader does not implement, no
+  // other rule of this one applies.
+  const format = map.get('format');
   if (typeof format !== 'string') {
     throw new MerkleLeavesListError(
       'SCHEMA_MERKLE_LEAVES_MALFORMED',
@@ -124,15 +164,26 @@ export function decodeLeavesList(bytes: Uint8Array): DecodedLeavesList {
     );
   }
 
-  const treeAlg = m['tree_alg'];
+  for (const key of map.keys()) {
+    if (!KEYS.has(key)) {
+      throw new MerkleLeavesListError(
+        'SCHEMA_MERKLE_LEAVES_MALFORMED',
+        typeof key === 'string'
+          ? `unknown leaves-list key '${key}'`
+          : 'a leaves-list key must be a text string',
+      );
+    }
+  }
+
+  const treeAlg = map.get('tree_alg');
   if (treeAlg !== TREE_ALG_RFC9162) {
     throw new MerkleLeavesListError(
       'SCHEMA_MERKLE_LEAVES_MALFORMED',
-      `tree_alg '${String(treeAlg)}' is not '${TREE_ALG_RFC9162}'`,
+      `tree_alg must be '${TREE_ALG_RFC9162}'`,
     );
   }
 
-  const root = m['root'];
+  const root = map.get('root');
   if (!(root instanceof Uint8Array) || root.length !== DIGEST_LENGTH) {
     throw new MerkleLeavesListError(
       'SCHEMA_MERKLE_LEAVES_MALFORMED',
@@ -140,7 +191,7 @@ export function decodeLeavesList(bytes: Uint8Array): DecodedLeavesList {
     );
   }
 
-  const leavesRaw = m['leaves'];
+  const leavesRaw = map.get('leaves');
   if (!Array.isArray(leavesRaw) || leavesRaw.length < 1) {
     throw new MerkleLeavesListError(
       'SCHEMA_MERKLE_LEAVES_MALFORMED',
@@ -159,22 +210,11 @@ export function decodeLeavesList(bytes: Uint8Array): DecodedLeavesList {
     leaves.push(leaf);
   }
 
-  const leafCountRaw = m['leaf_count'];
-  let leafCount: number;
-  if (typeof leafCountRaw === 'number' && Number.isInteger(leafCountRaw) && leafCountRaw >= 0) {
-    leafCount = leafCountRaw;
-  } else if (typeof leafCountRaw === 'bigint' && leafCountRaw >= 0n) {
-    if (leafCountRaw > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new MerkleLeavesListError(
-        'SCHEMA_MERKLE_LEAVES_MALFORMED',
-        'leaf_count exceeds Number.MAX_SAFE_INTEGER',
-      );
-    }
-    leafCount = Number(leafCountRaw);
-  } else {
+  const leafCount = map.get('leaf_count');
+  if (typeof leafCount !== 'number' || leafCount < 1 || leafCount > MAX_LEAF_COUNT) {
     throw new MerkleLeavesListError(
       'SCHEMA_MERKLE_LEAVES_MALFORMED',
-      'leaf_count must be a non-negative CBOR uint',
+      `leaf_count must be an integer in 1..${MAX_LEAF_COUNT}`,
     );
   }
   if (leaves.length !== leafCount) {
@@ -184,15 +224,12 @@ export function decodeLeavesList(bytes: Uint8Array): DecodedLeavesList {
     );
   }
 
-  let leafAlg: string | undefined;
-  if (m['leaf_alg'] !== undefined) {
-    if (typeof m['leaf_alg'] !== 'string') {
-      throw new MerkleLeavesListError(
-        'SCHEMA_MERKLE_LEAVES_MALFORMED',
-        'leaf_alg must be a text string when present',
-      );
-    }
-    leafAlg = m['leaf_alg'];
+  const leafAlg = map.get('leaf_alg');
+  if (map.has('leaf_alg') && typeof leafAlg !== 'string') {
+    throw new MerkleLeavesListError(
+      'SCHEMA_MERKLE_LEAVES_MALFORMED',
+      'leaf_alg must be a text string when present',
+    );
   }
 
   const recomputed = merkleSha2256Root(leaves);
@@ -209,7 +246,7 @@ export function decodeLeavesList(bytes: Uint8Array): DecodedLeavesList {
     root,
     leaves,
     leafCount,
-    ...(leafAlg !== undefined ? { leafAlg } : {}),
+    ...(typeof leafAlg === 'string' ? { leafAlg } : {}),
   };
   return out;
 }

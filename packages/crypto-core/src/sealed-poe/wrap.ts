@@ -13,7 +13,7 @@
 // The slot type is a discriminated union so every consumer is forced — at compile
 // time — to branch on the KEM before touching kem-specific fields.
 
-import { randomBytes } from '@noble/ciphers/utils.js';
+import { bytesToHex, randomBytes } from '@noble/ciphers/utils.js';
 
 import { chacha20Poly1305Encrypt } from '../aead/chacha20-poly1305';
 import {
@@ -21,20 +21,24 @@ import {
   MLKEM768X25519_ENC_LENGTH,
   MLKEM768X25519_ESEED_LENGTH,
   MLKEM768X25519_PUBLIC_KEY_LENGTH,
+  mlkem768x25519PublicKeyIsValid,
 } from '../kem/mlkem768x25519';
-import { x25519Ecdh, x25519PublicKey } from '../kem/x25519';
+import { isLowOrderX25519PublicKey, x25519Ecdh, x25519PublicKey } from '../kem/x25519';
 import { hkdfSha256 } from '../kdf/hkdf';
 
+import { contentMatchesHashes, type ItemHashes } from './content-hashes';
+import { sealedEnvelopeEncodedLength } from './envelope-size';
 import { EciesSealedPoeError } from './errors';
 import { streamSeal } from './stream';
 import {
   computeSlotsHash,
   computeSlotsMac,
   itemHashesHash,
+  MAX_DECODED_ENVELOPE_BYTES,
+  MAX_SLOTS,
   slotsPayloadKey,
   x25519KekSalt,
   xwingKekSalt,
-  type ItemHashes,
 } from './transcript';
 
 // The envelope-level KEM discriminator.
@@ -119,20 +123,26 @@ export interface WrapArgs {
   readonly plaintext: Uint8Array;
   // The item's plaintext-hash claim (registered algorithm id → digest bytes).
   // Its labelled digest is bound into the slots transcript, so the on-chain
-  // slots_mac match also confirms the envelope belongs to this hash claim.
+  // slots_mac match also confirms the envelope belongs to this hash claim. The
+  // plaintext must be the one these digests name, or nothing is sealed.
   readonly hashes: ItemHashes;
   readonly recipientPublicKeys: ReadonlyArray<Uint8Array>;
-  // KEM branch selector. Defaults to 'x25519' for the classical path. The
-  // recipient public-key length is validated against the chosen KEM.
-  readonly kem?: SealedKem;
-  readonly cek?: Uint8Array;
-  readonly nonce?: Uint8Array;
-  // Deterministic X25519 ephemeral scalars — x25519 branch only.
-  readonly ephemeralSecrets?: ReadonlyArray<Uint8Array>;
-  // Deterministic X-Wing encapsulation randomness (64 bytes each) — hybrid
-  // branch only. One per recipient, parallel to recipientPublicKeys.
-  readonly eseeds?: ReadonlyArray<Uint8Array>;
-  readonly skipShuffle?: boolean;
+  // The KEM every slot is wrapped under; each recipient key must be a public
+  // key of this KEM. `mlkem768x25519` is the one to choose unless a recipient
+  // only has a classical key.
+  readonly kem: SealedKem;
+}
+
+// The secrets a test vector fixes in place of fresh randomness. Not part of
+// the public sealing functions: a content key or nonce that repeats reveals
+// both plaintexts, so only the `testing` entry point can supply them.
+export interface FixedSealSecrets {
+  readonly cek: Uint8Array;
+  readonly nonce: Uint8Array;
+  // One per recipient, in recipient order: a 32-byte X25519 ephemeral scalar
+  // under `x25519`, 64 bytes of X-Wing encapsulation randomness under
+  // `mlkem768x25519`.
+  readonly ephemeralSecrets: ReadonlyArray<Uint8Array>;
 }
 
 // Anonymity invariant: wire ordering MUST NOT encode "primary
@@ -147,8 +157,8 @@ export interface WrapArgs {
 // cryptographically negligible — is exactly the property we cannot tolerate.
 // We reject any draw landing in the final partial block [limit, 2^32) and
 // redraw, leaving only the residues that map uniformly onto [0, m).
-// Exported so the rejection-bound arithmetic can be asserted directly in tests
-// without relying on a flaky statistical-distribution check.
+// Exported (from this module only, not from the package) so the rejection-bound
+// arithmetic can be asserted directly, without a flaky distribution check.
 export function uniformIndexBelow(m: number): number {
   // 2^32 mod m, computed without overflowing the 32-bit space.
   const limit = 0x1_0000_0000 - (0x1_0000_0000 % m);
@@ -177,15 +187,8 @@ function wrapSlotX25519(args: {
   privEph: Uint8Array | undefined;
   cek: Uint8Array;
   nonce: Uint8Array;
-  slotIdx: number;
 }): X25519Slot {
   const privEph = args.privEph ?? randomBytes(X25519_SECRET_KEY_LENGTH);
-  if (privEph.length !== X25519_SECRET_KEY_LENGTH) {
-    throw new EciesSealedPoeError(
-      'INVALID_EPHEMERAL_SECRET_LENGTH',
-      `ephemeralSecrets[${args.slotIdx}] MUST be exactly ${X25519_SECRET_KEY_LENGTH} bytes, got ${privEph.length}`,
-    );
-  }
   const epk = x25519PublicKey({ secretKey: privEph });
   const shared = x25519Ecdh({ secretKey: privEph, theirPublicKey: args.pubR });
   const kek = hkdfSha256({
@@ -216,6 +219,8 @@ function wrapSlotMlkem768X25519(args: {
   cek: Uint8Array;
   nonce: Uint8Array;
 }): Mlkem768X25519Slot {
+  // The caller judged the key (assertSealInputs), so encapsulation cannot
+  // refuse it.
   const { enc, ss } = mlkem768x25519Encapsulate({
     publicKey: args.pubR,
     ...(args.eseed !== undefined ? { eseed: args.eseed } : {}),
@@ -246,14 +251,31 @@ function wrapSlotMlkem768X25519(args: {
   return { kem_ct: enc, wrap };
 }
 
-// The envelope half of the wrap, factored out so the streaming sealer can reuse
-// it verbatim. It performs all input validation, derives the CEK+nonce, builds
-// (and shuffles) the slots, and computes slots_mac — everything EXCEPT sealing
-// the body. It returns the finished envelope plus the derived `payloadKey`, so a
-// caller can stream the content under the same key the buffered `streamSeal`
-// would use. The envelope depends only on CEK, nonce, recipients, and hashes —
-// never on the plaintext — so it is fully resolved before a single content byte
-// is read.
+// The zero-nonce per-slot wrap is sound only while every slot has its own KEK,
+// and the KEK is a function of the slot's KEM material. Repeated material means
+// the randomness repeated (a broken or injected source), so nothing is sealed.
+function assertUniqueKemMaterial(
+  materials: ReadonlyArray<Uint8Array>,
+  field: 'epk' | 'kem_ct',
+): void {
+  const seen = new Set<string>();
+  materials.forEach((material, i) => {
+    const key = bytesToHex(material);
+    if (seen.has(key)) {
+      throw new EciesSealedPoeError(
+        'ENC_SLOTS_DUPLICATE_KEM_MATERIAL',
+        `slots[${i}].${field} duplicates an earlier slot; per-slot KEK uniqueness is violated`,
+      );
+    }
+    seen.add(key);
+  });
+}
+
+// The envelope half of the wrap, shared by the buffered and the streaming
+// sealer: the CEK and nonce drawn (or taken), the slots built and shuffled, and
+// slots_mac computed. Everything EXCEPT sealing the body. The envelope depends
+// only on CEK, nonce, recipients, and hashes, never on the plaintext, so it is
+// fully resolved before a single content byte is read.
 export interface SealedEnvelopeBuild {
   readonly envelope: SealedEnvelope;
   readonly payloadKey: Uint8Array;
@@ -263,171 +285,235 @@ export interface SealedEnvelopeBuild {
 // the streaming/buffered caller's concern, not the envelope's).
 export type EnvelopeArgs = Omit<WrapArgs, 'plaintext'>;
 
-export function buildSealedEnvelope(args: EnvelopeArgs): SealedEnvelopeBuild {
-  const { recipientPublicKeys } = args;
-  const kem: SealedKem = args.kem ?? 'x25519';
-  const n = recipientPublicKeys.length;
+const EPHEMERAL_SECRET_LENGTH: Readonly<Record<SealedKem, number>> = {
+  x25519: X25519_SECRET_KEY_LENGTH,
+  mlkem768x25519: MLKEM768X25519_ESEED_LENGTH,
+};
 
-  // The hash-claim digest is computed before any KEM/AEAD work: an item without
-  // a content hash cannot be sealed (the ciphertext is bound to the plaintext
-  // only through that digest).
+// A seal whose inputs have all been judged, with nothing drawn or derived yet.
+interface SealPlan {
+  readonly args: EnvelopeArgs;
+  readonly fixed: FixedSealSecrets | undefined;
+  readonly hashesHash: Uint8Array;
+}
+
+// Typed rejections fire in a pinned order, all before any key work: the hash
+// claim, the KEM identifier, the recipient list (present, not too many, not too
+// large an envelope), each recipient key in turn, then (for a vector) the fixed
+// secrets.
+function planSeal(args: EnvelopeArgs, fixed: FixedSealSecrets | undefined): SealPlan {
+  // Judged before anything else: an item whose hash claim cannot stand is not
+  // sealed, whatever else is wrong with the call.
   const hashesHash = itemHashesHash(args.hashes);
+  assertSealInputs(args, fixed);
+  return { args, fixed, hashesHash };
+}
 
-  // There is no fixed upper bound on slot count; the producer SDK polices the
-  // per-record byte budget. Only the lower bound is enforced here.
+// An envelope with `count` empty-valued slots of `kem`: every field has the
+// length the sealed one will have, which is all its encoded size depends on.
+function envelopeOfSize(kem: SealedKem, count: number): SealedEnvelope {
+  const header = {
+    scheme: 1,
+    aead: SEALED_POE_AEAD,
+    nonce: new Uint8Array(NONCE_LENGTH),
+    slots_mac: new Uint8Array(SLOTS_MAC_LENGTH),
+  } as const;
+  const wrap = new Uint8Array(WRAP_LENGTH);
+  return kem === 'x25519'
+    ? {
+        ...header,
+        kem,
+        slots: new Array<X25519Slot>(count).fill({
+          epk: new Uint8Array(X25519_PUBLIC_KEY_LENGTH),
+          wrap,
+        }),
+      }
+    : {
+        ...header,
+        kem,
+        slots: new Array<Mlkem768X25519Slot>(count).fill({
+          kem_ct: new Uint8Array(MLKEM768X25519_ENC_LENGTH),
+          wrap,
+        }),
+      };
+}
+
+function assertSealInputs(args: EnvelopeArgs, fixed: FixedSealSecrets | undefined): void {
+  const { kem, recipientPublicKeys } = args;
+  if (kem !== 'x25519' && kem !== 'mlkem768x25519') {
+    throw new EciesSealedPoeError(
+      'UNSUPPORTED_KEM_ALG',
+      `kem=${String(kem)} unsupported (expected 'x25519' or 'mlkem768x25519')`,
+    );
+  }
+  const n = recipientPublicKeys.length;
   if (n < 1) {
     throw new EciesSealedPoeError(
       'ENC_SLOTS_EMPTY',
       `recipientPublicKeys.length=${n} must be >= 1`,
     );
   }
-
+  // The bounds every reader applies to the envelope, in the reader's order. An
+  // envelope above one of them is refused by the record encoder and by every
+  // recipient, so nothing is sealed, and no storage paid, for a record nobody
+  // could use. A transaction carries far less: whoever assembles the record
+  // still polices its own byte budget.
+  if (n > MAX_SLOTS) {
+    throw new EciesSealedPoeError(
+      'ENC_SLOTS_TOO_MANY',
+      `recipientPublicKeys.length=${n} exceeds MAX_SLOTS=${MAX_SLOTS}`,
+    );
+  }
+  const envelopeBytes = sealedEnvelopeEncodedLength(envelopeOfSize(kem, n));
+  if (envelopeBytes > MAX_DECODED_ENVELOPE_BYTES) {
+    throw new EciesSealedPoeError(
+      'ENC_ENVELOPE_TOO_LARGE',
+      `an envelope for ${n} recipients is ${envelopeBytes} bytes; the bound is MAX_DECODED_ENVELOPE_BYTES=${MAX_DECODED_ENVELOPE_BYTES}`,
+    );
+  }
   const expectedPubLen =
     kem === 'x25519' ? X25519_PUBLIC_KEY_LENGTH : MLKEM768X25519_PUBLIC_KEY_LENGTH;
   for (let i = 0; i < n; i++) {
     const pub = recipientPublicKeys[i];
-    if (pub === undefined || pub.length !== expectedPubLen) {
+    if (!(pub instanceof Uint8Array) || pub.length !== expectedPubLen) {
       throw new EciesSealedPoeError(
-        'KEM_EPK_LENGTH_MISMATCH',
+        'INVALID_RECIPIENT_KEY',
         `recipientPublicKeys[${i}] MUST be exactly ${expectedPubLen} bytes for kem='${kem}'`,
+        { index: i },
+      );
+    }
+    // Key generation never outputs a small-order X25519 point. Sealing to one
+    // would give the classical path no secret at all and leave the hybrid path
+    // on ML-KEM alone, so the key is refused, whichever KEM it belongs to.
+    if (isLowOrderX25519PublicKey(pub.subarray(expectedPubLen - X25519_PUBLIC_KEY_LENGTH))) {
+      throw new EciesSealedPoeError(
+        'INVALID_RECIPIENT_KEY',
+        `recipientPublicKeys[${i}] carries a small-order X25519 point`,
+        { index: i },
+      );
+    }
+    if (kem === 'mlkem768x25519' && !mlkem768x25519PublicKeyIsValid(pub)) {
+      throw new EciesSealedPoeError(
+        'INVALID_RECIPIENT_KEY',
+        `recipientPublicKeys[${i}] fails the ML-KEM modulus check`,
+        { index: i },
       );
     }
   }
-
-  if (kem === 'x25519') {
-    if (args.eseeds !== undefined) {
-      throw new EciesSealedPoeError(
-        'EPHEMERAL_SECRETS_COUNT_MISMATCH',
-        "eseeds is an X-Wing (mlkem768x25519) override and MUST NOT be supplied for kem='x25519'",
-      );
-    }
-    if (args.ephemeralSecrets !== undefined && args.ephemeralSecrets.length !== n) {
-      throw new EciesSealedPoeError(
-        'EPHEMERAL_SECRETS_COUNT_MISMATCH',
-        `ephemeralSecrets.length=${args.ephemeralSecrets.length} must match recipientPublicKeys.length=${n}`,
-      );
-    }
-  } else {
-    if (args.ephemeralSecrets !== undefined) {
-      throw new EciesSealedPoeError(
-        'EPHEMERAL_SECRETS_COUNT_MISMATCH',
-        "ephemeralSecrets is an X25519 override and MUST NOT be supplied for kem='mlkem768x25519'",
-      );
-    }
-    if (args.eseeds !== undefined) {
-      if (args.eseeds.length !== n) {
-        throw new EciesSealedPoeError(
-          'EPHEMERAL_SECRETS_COUNT_MISMATCH',
-          `eseeds.length=${args.eseeds.length} must match recipientPublicKeys.length=${n}`,
-        );
-      }
-      for (let i = 0; i < n; i++) {
-        const eseed = args.eseeds[i]!;
-        if (eseed.length !== MLKEM768X25519_ESEED_LENGTH) {
-          throw new EciesSealedPoeError(
-            'INVALID_EPHEMERAL_SECRET_LENGTH',
-            `eseeds[${i}] MUST be exactly ${MLKEM768X25519_ESEED_LENGTH} bytes, got ${eseed.length}`,
-          );
-        }
-      }
-    }
+  if (fixed === undefined) return;
+  if (fixed.ephemeralSecrets.length !== n) {
+    throw new EciesSealedPoeError(
+      'EPHEMERAL_SECRETS_COUNT_MISMATCH',
+      `ephemeralSecrets.length=${fixed.ephemeralSecrets.length} must match recipientPublicKeys.length=${n}`,
+    );
   }
-
-  const cek = args.cek ?? randomBytes(CEK_LENGTH);
-  const nonce = args.nonce ?? randomBytes(NONCE_LENGTH);
-  if (cek.length !== CEK_LENGTH) {
+  fixed.ephemeralSecrets.forEach((secret, i) => {
+    if (secret.length !== EPHEMERAL_SECRET_LENGTH[kem]) {
+      throw new EciesSealedPoeError(
+        'INVALID_EPHEMERAL_SECRET_LENGTH',
+        `ephemeralSecrets[${i}] MUST be exactly ${EPHEMERAL_SECRET_LENGTH[kem]} bytes for kem='${kem}', got ${secret.length}`,
+      );
+    }
+  });
+  if (fixed.cek.length !== CEK_LENGTH) {
     throw new EciesSealedPoeError(
       'INVALID_CEK_LENGTH',
-      `cek MUST be exactly ${CEK_LENGTH} bytes, got ${cek.length}`,
+      `cek MUST be exactly ${CEK_LENGTH} bytes, got ${fixed.cek.length}`,
     );
   }
-  if (nonce.length !== NONCE_LENGTH) {
+  if (fixed.nonce.length !== NONCE_LENGTH) {
     throw new EciesSealedPoeError(
       'NONCE_LENGTH_MISMATCH',
-      `nonce MUST be exactly ${NONCE_LENGTH} bytes, got ${nonce.length}`,
+      `nonce MUST be exactly ${NONCE_LENGTH} bytes, got ${fixed.nonce.length}`,
     );
   }
+}
+
+// With `fixed`, every random input is taken from it and the slots keep the
+// order of the recipients, so the output is a pure function of the arguments.
+export function buildSealedEnvelope(
+  args: EnvelopeArgs,
+  fixed?: FixedSealSecrets,
+): SealedEnvelopeBuild {
+  return wrapContentKey(planSeal(args, fixed));
+}
+
+// The key work of a seal: draws the CEK and the nonce and wraps the CEK to
+// every recipient.
+function wrapContentKey({ args, fixed, hashesHash }: SealPlan): SealedEnvelopeBuild {
+  const { kem, recipientPublicKeys } = args;
+
+  const cek = fixed?.cek ?? randomBytes(CEK_LENGTH);
+  const nonce = fixed?.nonce ?? randomBytes(NONCE_LENGTH);
+
+  // Anonymity invariant (see csprngShuffle): the slots are permuted before the
+  // transcript is built, so the MAC binds the on-wire order.
+  const ordered = <S>(
+    slots: S[],
+    field: 'epk' | 'kem_ct',
+    material: (slot: S) => Uint8Array,
+  ): S[] => {
+    assertUniqueKemMaterial(slots.map(material), field);
+    if (fixed === undefined) csprngShuffle(slots);
+    return slots;
+  };
+  const slotsMac = (slots: ReadonlyArray<X25519Slot | Mlkem768X25519Slot>): Uint8Array =>
+    sizedSlotsMac(cek, computeSlotsHash({ aead: SEALED_POE_AEAD, kem, nonce, slots, hashesHash }));
 
   let envelope: SealedEnvelope;
   if (kem === 'x25519') {
-    const slots: X25519Slot[] = [];
-    for (let i = 0; i < n; i++) {
-      slots.push(
-        wrapSlotX25519({
-          pubR: recipientPublicKeys[i]!,
-          privEph: args.ephemeralSecrets ? (args.ephemeralSecrets[i] as Uint8Array) : undefined,
-          cek,
-          nonce,
-          slotIdx: i,
-        }),
-      );
-    }
-    // Anonymity invariant (see csprngShuffle comment). The transcript is built
-    // AFTER the shuffle so the MAC binds the on-wire slot order.
-    if (args.skipShuffle !== true) {
-      csprngShuffle(slots);
-    }
-    const slotsHash = computeSlotsHash({
-      aead: SEALED_POE_AEAD,
-      kem: 'x25519',
-      nonce,
-      slots,
-      hashesHash,
-    });
-    envelope = {
-      scheme: 1,
-      aead: SEALED_POE_AEAD,
-      kem: 'x25519',
-      nonce,
-      slots,
-      slots_mac: sizedSlotsMac(cek, slotsHash),
-    };
+    const slots = ordered(
+      recipientPublicKeys.map((pubR, i) =>
+        wrapSlotX25519({ pubR, privEph: fixed?.ephemeralSecrets[i], cek, nonce }),
+      ),
+      'epk',
+      (slot) => slot.epk,
+    );
+    envelope = { scheme: 1, aead: SEALED_POE_AEAD, kem, nonce, slots, slots_mac: slotsMac(slots) };
   } else {
-    const slots: Mlkem768X25519Slot[] = [];
-    for (let i = 0; i < n; i++) {
-      slots.push(
-        wrapSlotMlkem768X25519({
-          pubR: recipientPublicKeys[i]!,
-          eseed: args.eseeds ? (args.eseeds[i] as Uint8Array) : undefined,
-          cek,
-          nonce,
-        }),
-      );
-    }
-    if (args.skipShuffle !== true) {
-      csprngShuffle(slots);
-    }
-    const slotsHash = computeSlotsHash({
-      aead: SEALED_POE_AEAD,
-      kem: 'mlkem768x25519',
-      nonce,
-      slots,
-      hashesHash,
-    });
-    envelope = {
-      scheme: 1,
-      aead: SEALED_POE_AEAD,
-      kem: 'mlkem768x25519',
-      nonce,
-      slots,
-      slots_mac: sizedSlotsMac(cek, slotsHash),
-    };
+    const slots = ordered(
+      recipientPublicKeys.map((pubR, i) =>
+        wrapSlotMlkem768X25519({ pubR, eseed: fixed?.ephemeralSecrets[i], cek, nonce }),
+      ),
+      'kem_ct',
+      (slot) => slot.kem_ct,
+    );
+    envelope = { scheme: 1, aead: SEALED_POE_AEAD, kem, nonce, slots, slots_mac: slotsMac(slots) };
   }
 
   // Content is encrypted under a derived `payload_key` (a separate HKDF leaf of
   // the CEK salted by the envelope-unique nonce), never under the CEK directly,
   // in the segmented STREAM format. There is no content AAD: the content binds
-  // to the header transitively — payload_key derives from the CEK, and the CEK
-  // is committed to the full header (including hashes_hash) by slots_mac. The
-  // key is derived here (not in the caller) so the buffered and streaming seal
-  // paths share one derivation.
+  // to the header transitively, since payload_key derives from the CEK and the
+  // CEK is committed to the full header (including hashes_hash) by slots_mac.
+  // The key is derived here (not in the caller) so the buffered and streaming
+  // seal paths share one derivation.
   return { envelope, payloadKey: slotsPayloadKey({ cek, nonce }) };
 }
 
+// The buffered seal behind `eciesSealedPoeWrap` and its vector twin.
+export function sealBuffered(args: WrapArgs, fixed?: FixedSealSecrets): SealedPoeOutput {
+  const plan = planSeal(args, fixed);
+  // The record will say that this ciphertext holds the content `hashes` names.
+  // Sealing anything else would publish a claim no recipient can confirm, so it
+  // is refused before a key is drawn or anything is encrypted.
+  if (!contentMatchesHashes(args.hashes, args.plaintext)) {
+    throw new EciesSealedPoeError(
+      'CONTENT_HASH_MISMATCH',
+      'plaintext does not match the digests in hashes',
+    );
+  }
+  const { envelope, payloadKey } = wrapContentKey(plan);
+  return { envelope, ciphertext: streamSeal({ payloadKey, plaintext: args.plaintext }) };
+}
+
+/**
+ * Seal `plaintext` to every key in `recipientPublicKeys`. The content key, the
+ * nonce and the per-recipient KEM randomness are drawn fresh on every call, and
+ * the slots are shuffled so their order says nothing about the recipients.
+ */
 export function eciesSealedPoeWrap(args: WrapArgs): SealedPoeOutput {
-  const { envelope, payloadKey } = buildSealedEnvelope(args);
-  const ciphertext = streamSeal({ payloadKey, plaintext: args.plaintext });
-  return { envelope, ciphertext };
+  return sealBuffered(args);
 }
 
 function sizedSlotsMac(cek: Uint8Array, slotsHash: Uint8Array): Uint8Array {

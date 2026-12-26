@@ -69,10 +69,17 @@ const PUBLISH_BODY = {
   balance_after_usd_micros: '4500000',
 };
 
-function makeUploadsResponse(uri: string) {
-  return {
-    uploads: [{ idx: 0, ok: true, uri, sha256: '00'.repeat(32), bytes: 42 }],
-  };
+/** The digest and the length of the file in an upload request. */
+async function uploadedFile(init: RequestInit | undefined) {
+  const file = (init!.body as FormData).get('file_0') as Blob;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  return { sha256: Buffer.from(nobleSha256(bytes)).toString('hex'), bytes: bytes.length };
+}
+
+/** A gateway that stores the file it is sent at `uri`. */
+function storedAt(uri: string) {
+  return async (_url: unknown, init?: RequestInit): Promise<Response> =>
+    jsonResponse({ uploads: [{ idx: 0, ok: true, uri, ...(await uploadedFile(init)) }] }, 200);
 }
 
 describe('PoeNamespace.publishContent — hash-only happy path', () => {
@@ -201,7 +208,7 @@ describe('PoeNamespace.publishMerkle — internal quote + uploads + publish', ()
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(jsonResponse(QUOTE_BODY, 200))
-      .mockResolvedValueOnce(jsonResponse(makeUploadsResponse(arUri), 200))
+      .mockImplementationOnce(storedAt(arUri))
       .mockResolvedValueOnce(jsonResponse(PUBLISH_BODY, 202));
 
     const client = makeClient(fetchMock);
@@ -230,11 +237,10 @@ describe('PoeNamespace.publishMerkle — internal quote + uploads + publish', ()
     expect(quoteBody.recipient_count).toBe(0);
     expect(quoteBody.file_bytes_total).toBe(leavesListBytes.length);
 
-    // The upload rode the deterministic content-derived idempotency key.
-    const uploadHeaders = (fetchMock.mock.calls[1]![1] as { headers: Headers }).headers;
-    expect(uploadHeaders.get('idempotency-key')).toBe(
-      `merkle1-${bytesToHex(nobleSha256(leavesListBytes)).slice(0, 32)}`,
-    );
+    // The helper makes up no idempotency key: none of its requests carries one.
+    for (const [, init] of fetchMock.mock.calls) {
+      expect((init as { headers: Headers }).headers.has('idempotency-key')).toBe(false);
+    }
 
     // Submitted record must validate, carry merkle[0] with the right root,
     // consume the internal quote, and be archived verbatim in the response.
@@ -262,7 +268,7 @@ describe('PoeNamespace.publishMerkle — internal quote + uploads + publish', ()
       const fetchMock = vi
         .fn()
         .mockResolvedValueOnce(jsonResponse(QUOTE_BODY, 200))
-        .mockResolvedValueOnce(jsonResponse(makeUploadsResponse(arUri), 200))
+        .mockImplementationOnce(storedAt(arUri))
         .mockResolvedValueOnce(jsonResponse(PUBLISH_BODY, 202));
       const client = makeClient(fetchMock);
       await client.poe.publishMerkle({
@@ -306,7 +312,7 @@ describe('PoeNamespace.publishMerkle — internal quote + uploads + publish', ()
           200,
         ),
       )
-      .mockResolvedValueOnce(jsonResponse(makeUploadsResponse(arUri), 200))
+      .mockImplementationOnce(storedAt(arUri))
       .mockResolvedValueOnce(
         jsonResponse(
           { quote_id: 'lock-2', amount: '42', currency: 'USD', expires_at: '2100-01-01T00:00:00Z' },
@@ -337,7 +343,7 @@ describe('PoeNamespace.publishMerkle — internal quote + uploads + publish', ()
           200,
         ),
       )
-      .mockResolvedValueOnce(jsonResponse(makeUploadsResponse(arUri), 200))
+      .mockImplementationOnce(storedAt(arUri))
       .mockResolvedValueOnce(
         jsonResponse(
           {
@@ -396,6 +402,79 @@ describe('PoeNamespace.publishMerkle — internal quote + uploads + publish', ()
     );
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
+
+  it('repeats an upload the storage backend could not take just then, and publishes once', async () => {
+    const leaves = [nobleSha256(new Uint8Array([0]))];
+    const arUri = `ar://${'R'.repeat(43)}`;
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(QUOTE_BODY, 200))
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            uploads: [
+              { idx: 0, ok: false, error: { code: 'service-unavailable', detail: 'later' } },
+            ],
+          },
+          200,
+        ),
+      )
+      .mockImplementationOnce(storedAt(arUri))
+      .mockResolvedValueOnce(jsonResponse(PUBLISH_BODY, 202));
+
+    const out = await makeClient(fetchMock).poe.publishMerkle({ leaves });
+
+    expect(out.ar_uri).toBe(arUri);
+    expect(fetchMock.mock.calls.map(([url]) => String(url).split('/api/v1')[1])).toEqual([
+      '/poe/quote',
+      '/poe/uploads',
+      '/poe/uploads',
+      '/poe/publish',
+    ]);
+  });
+
+  it('follows an upload the gateway accepted until it is stored, then binds that uri', async () => {
+    const leaves = [nobleSha256(new Uint8Array([0]))];
+    const arUri = `ar://${'F'.repeat(43)}`;
+    let sent = {};
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse(QUOTE_BODY, 200))
+      .mockImplementationOnce(async (_url: unknown, init?: RequestInit) => {
+        sent = await uploadedFile(init);
+        return jsonResponse(
+          { uploads: [{ idx: 0, accepted: true, attempt_id: 'att-merkle' }] },
+          200,
+        );
+      })
+      .mockImplementationOnce(async () =>
+        jsonResponse(
+          {
+            attempt_id: 'att-merkle',
+            state: 'committed',
+            ...sent,
+            backend: 'arweave',
+            uri: arUri,
+            charged_usd_micros: 3,
+          },
+          200,
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse(PUBLISH_BODY, 202));
+
+    const out = await makeClient(fetchMock).poe.publishMerkle({ leaves });
+
+    expect(out.ar_uri).toBe(arUri);
+    expect(String(fetchMock.mock.calls[2]![0])).toBe(
+      'https://cardanowall.com/api/v1/poe/uploads/attempts/att-merkle',
+    );
+    const published = JSON.parse((fetchMock.mock.calls[3]![1] as { body: string }).body) as {
+      record: string;
+    };
+    const validated = validatePoeRecord(hexToBytes(published.record));
+    if (!validated.valid) throw new Error('published record does not validate');
+    expect(validated.record.merkle![0]!.uris).toEqual([arUri]);
+  });
 });
 
 describe('PoeNamespace.publishContent — malformed signer rejections', () => {
@@ -413,6 +492,22 @@ describe('PoeNamespace.publishContent — malformed signer rejections', () => {
     ).rejects.toMatchObject({
       code: 'INVALID_SIGNER_PUBKEY',
     });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('refuses a signature that does not verify, before any request is made', async () => {
+    const fetchMock = vi.fn();
+    const client = makeClient(fetchMock);
+    const honest = makeInMemorySigner();
+    // The right key, a well-formed signature, but over other bytes: what a
+    // signer wired to the wrong payload returns.
+    const confused: Signer = {
+      signerPubkey: honest.signerPubkey,
+      sign: async () => honest.sign(new TextEncoder().encode('something else')),
+    };
+    await expect(
+      client.poe.publishContent({ content: 'x', quoteId: QUOTE_ID, signer: confused }),
+    ).rejects.toMatchObject({ name: 'OffHostSignError', code: 'SIGNATURE_INVALID' });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

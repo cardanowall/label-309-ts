@@ -54,6 +54,18 @@ import { dualHashStream } from '@cardanowall/crypto-core';
 const { sha256, blake2b256 } = await dualHashStream(fileChunkAsyncIterable);
 ```
 
+When the bytes do not come as one stream (a download that is resumed, pieces
+handed over by a callback), feed them to a hasher as they come:
+
+```ts
+import { createDualHasher } from '@cardanowall/crypto-core';
+
+const hasher = await createDualHasher();
+hasher.update(firstPiece);
+hasher.update(secondPiece);
+const { sha256, blake2b256 } = hasher.digest();
+```
+
 ### Derive an identity and sign
 
 ```ts
@@ -89,11 +101,13 @@ const plaintext = new TextEncoder().encode('secret payload');
 const { sha256 } = dualHash(plaintext);
 const hashes = { 'sha2-256': sha256 };
 
-// Default KEM is classical X25519; pass kem: 'mlkem768x25519' for the hybrid PQ branch.
+// The KEM is named on every seal. Prefer 'mlkem768x25519' (hybrid post-quantum,
+// 1216-byte keys); 'x25519' seals to classical 32-byte keys.
 const { envelope, ciphertext } = eciesSealedPoeWrap({
   plaintext,
   hashes,
   recipientPublicKeys: [recipient.publicKey],
+  kem: 'x25519',
 });
 
 const result = eciesSealedPoeUnwrap({
@@ -104,17 +118,64 @@ const result = eciesSealedPoeUnwrap({
 });
 
 if (result.matched) {
-  // result.plaintext recovers the original bytes
+  // result.plaintext is the content the record names: it matched every digest in `hashes`
 } else {
   // result.reason is 'WRONG_RECIPIENT_KEY' | 'TAMPERED_HEADER' | 'TAMPERED_CIPHERTEXT'
+  //   | 'CONTENT_HASH_MISMATCH'; no plaintext is returned
 }
 ```
+
+Sealing takes as many recipients as a reader accepts (1024 slots and 65536 bytes of envelope, which is
+695 classical or 55 hybrid recipients) and refuses more before anything is encrypted. A Cardano
+transaction carries less than that.
+
+Sealing and opening check the content against `hashes` themselves. Sealing refuses a plaintext that
+does not match the digests (`EciesSealedPoeError` with code `CONTENT_HASH_MISMATCH`) before anything
+is encrypted, and opening never hands back a plaintext other than the one the record names. A name in
+`hashes` that the registry does not know, or a digest of the wrong length, is refused on both sides
+before any key work. Content keys, nonces, salts and ephemeral secrets are always drawn fresh; the
+variants that take fixed ones, for reproducing published vectors, live in
+`@cardanowall/crypto-core/testing` and are not for production code.
 
 Recipients holding a rotated identity (current key plus archived keys, across both KEMs) pass the
 whole `recipientKeyBundle` instead of a single key; the trial-decrypt loop is constant-time over the
 slot count by default. `eciesSealedPoeTrialDecrypt` recovers the content key and slot index _without_
 the off-chain ciphertext — the operation an inbox scanner runs to discover readable records before
 fetching their blobs.
+
+### Seal and open large content as a stream
+
+`sealStream` / `unwrapStream` (and `passphraseSealStream` / `passphraseOpenStream` for the passphrase
+key path) process content chunk by chunk without holding it in memory.
+
+```ts
+import { SealedStreamError, unwrapStream } from '@cardanowall/crypto-core';
+
+const { plaintext } = unwrapStream({
+  envelope,
+  ciphertext,
+  hashes,
+  keys: { recipientSecretKey: recipient.secretKey },
+});
+try {
+  for await (const chunk of plaintext) await temporaryFile.write(chunk);
+  await temporaryFile.renameIntoPlace();
+} catch (error) {
+  await temporaryFile.remove();
+  if (error instanceof SealedStreamError) {
+    // error.reason: the same four reasons as the buffered opener
+  }
+  throw error;
+}
+```
+
+Plaintext handed out by a stream opener is tentative until the iteration has ended. The iteration
+ends normally only when every chunk authenticated, the last one was marked last, and the whole
+plaintext matched `hashes`; in every other case it throws. So write the chunks to a private temporary
+file and rename it into place only after the iteration finished without an error, and delete it
+otherwise. On the sealing side the last sealed chunk is held back until the whole input has been
+hashed: a ciphertext stream that ended without an error is complete and matches `hashes`, and one
+that threw has no end and no reader accepts it.
 
 ### Address a recipient as an age-style string
 
@@ -138,16 +199,16 @@ Each group is also a subpath export. Names below are the actual exported symbols
 
 | Group         | Catalogue                                                                                                                                                                |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `hash`        | `sha256` (FIPS 180-4), `blake2b256` / `blake2b224` (RFC 7693, CIP-19), `dualHash` / `dualHashStream`, `merkleSha2256Root` and inclusion-proof helpers (RFC 9162)         |
-| `kdf`         | `hkdfSha256` (RFC 5869), `argon2idV13` (RFC 9106), `pbkdf2Sha256` (RFC 8018)                                                                                             |
+| `hash`        | `sha256` (FIPS 180-4), `blake2b256` / `blake2b224` (RFC 7693, CIP-19), `dualHash`, `dualHashStream`, `createDualHasher`, `merkleSha2256Root`, inclusion proof (RFC 9162) |
+| `kdf`         | `hkdfSha256` (RFC 5869), `argon2idV13` (RFC 9106)                                                                                                                        |
 | `sig`         | `signEd25519` / `verifyEd25519` / `getPublicKeyEd25519` (RFC 8032, strict non-cofactored verification), identity-link challenge builder                                  |
 | `kem`         | `x25519Keygen` / `x25519PublicKey` / `x25519Ecdh` (RFC 7748, low-order-point rejection); `mlkem768x25519Keygen` / `…Encapsulate` / `…Decapsulate` (X-Wing hybrid PQ KEM) |
-| `aead`        | `chacha20Poly1305*` (RFC 8439), `xchacha20Poly1305*`, `aes256Gcm*`                                                                                                       |
+| `aead`        | `chacha20Poly1305*` (RFC 8439), `xchacha20Poly1305*`                                                                                                                     |
 | `cbor`        | `encodeCanonicalCbor` / `decodeCanonicalCbor` (RFC 8949 §4.2.1) plus a permissive outer-wire decoder                                                                     |
 | `cose`        | `coseSign1Label309Build` / `coseSign1Label309Verify`, `encodeCoseSign1` / `decodeCoseSign1`, `buildLabel309SigStructure` (COSE_Sign1, RFC 9052)                          |
 | `seed-derive` | `deriveEd25519KeypairFromSeed`, `deriveX25519KeypairFromSeed`, `deriveMlKem768X25519KeypairFromSeed` — deterministic long-term identity keys from one 32-byte seed       |
-| `discovery`   | `derivePassphraseDiscoveryTag` (Argon2id → HMAC), `deriveWebauthnDiscoveryTagFromPrf` — envelope-discovery tags                                                          |
-| `sealed-poe`  | `eciesSealedPoeWrap` / `eciesSealedPoeUnwrap` / `eciesSealedPoeTrialDecrypt`, the slots codec, and `RecipientKeyBundle` (age-style ECIES with AEAD-bound slots)          |
+| `sealed-poe`  | `eciesSealedPoeWrap` / `eciesSealedPoeUnwrap` / `eciesSealedPoeTrialDecrypt`, `sealStream` / `unwrapStream`, the passphrase pair, the slots codec, `RecipientKeyBundle`  |
+| `testing`     | `eciesSealedPoeWrapDeterministic` and the other `…Deterministic` seals, which take the secrets a seal otherwise draws; for reproducing published vectors only            |
 | `merkle`      | `encodeLeavesList` / `decodeLeavesList` — canonical-CBOR codec for the off-chain Merkle leaves-list artefact                                                             |
 | `recipient`   | `encodeAgeX25519Recipient` / `encodeAgeXWingRecipient` / `parseAgeRecipient`, bech32 codec                                                                               |
 | `util`        | `compareCt` (constant-time comparison), `hexToBytes`                                                                                                                     |

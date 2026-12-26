@@ -22,12 +22,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { sha256 } from '@noble/hashes/sha2.js';
 import { describe, expect, it } from 'vitest';
 
 import { encodeCanonicalCbor, type CanonicalCborValue } from '../cbor/canonical';
-import { mlkem768x25519Keygen } from '../kem/mlkem768x25519';
+import { mlkem768x25519Decapsulate, mlkem768x25519Keygen } from '../kem/mlkem768x25519';
 import { x25519PublicKey } from '../kem/x25519';
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 
+import type { ItemHashes } from './content-hashes';
+import type { SealedOpenFailureReason } from './errors';
 import {
   CARDANO_POE_PW_NORM_PROFILE,
   CARDANO_POE_SLOTS_TRANSCRIPT_PREFIX,
@@ -36,10 +40,10 @@ import {
   itemHashesHash,
   x25519KekSalt,
   xwingKekSalt,
-  type ItemHashes,
 } from './transcript';
-import { eciesSealedPoeUnwrap, type UnwrapFailureReason } from './unwrap';
+import { eciesSealedPoeUnwrap } from './unwrap';
 import {
+  eciesSealedPoeWrap,
   SEALED_POE_AEAD,
   type Mlkem768X25519Slot,
   type SealedEnvelope,
@@ -169,7 +173,7 @@ interface AllZeroSharedVector {
   hashes: Record<string, string>;
   ciphertext_hex: string;
   recipient_secret_hex: string;
-  expected_reason: UnwrapFailureReason;
+  expected_reason: SealedOpenFailureReason;
 }
 
 interface HybridSlotHex {
@@ -193,7 +197,7 @@ interface HybridHeaderBindingVector {
   ciphertext_hex: string;
   // The recipient's X-Wing secret seed (the hybrid path's recipient secret).
   recipient_secret_hex: string;
-  expected_reason: UnwrapFailureReason;
+  expected_reason: SealedOpenFailureReason;
 }
 
 interface ConstructionNegativeCorpus {
@@ -266,6 +270,108 @@ describe('sealed-poe construction negatives — pinned conformance vectors', () 
       }
     });
   }
+});
+
+// ---------------------------------------------------------------------------
+// low-order-points.json + the seal-side recipient-key negatives
+// ---------------------------------------------------------------------------
+
+interface LowOrderCorpus {
+  decapsulation_vectors: Array<{
+    name: string;
+    sk_seed_hex: string;
+    enc_hex: string;
+    expected_ss_hex: string;
+  }>;
+  envelope_vectors: Array<{
+    name: string;
+    envelope: HybridEnvelopeHex;
+    ciphertext_hex: string;
+    hashes: Record<string, string>;
+    recipient_secret_hex: string;
+    expected_matched: boolean;
+    expected_plaintext_hex?: string;
+    expected_reason?: SealedOpenFailureReason;
+  }>;
+  recipient_key_vectors: RecipientKeyVector[];
+}
+
+interface RecipientKeyVector {
+  name: string;
+  kem?: 'x25519' | 'mlkem768x25519';
+  recipient_public_hex: string;
+  expected_error_code: string;
+}
+
+describe('small-order X25519 points in hybrid slots and recipient keys', () => {
+  const corpus = loadFixture<LowOrderCorpus>('low-order-points.json');
+  const modulus = loadFixture<{ xwing_invalid_recipient_pk_vectors: RecipientKeyVector[] }>(
+    'construction-negative.json',
+  );
+
+  it.each(corpus.decapsulation_vectors)('decapsulates to the pinned secret: $name', (v) => {
+    const ss = mlkem768x25519Decapsulate({
+      secretSeed: hexToBytes(v.sk_seed_hex),
+      enc: hexToBytes(v.enc_hex),
+    });
+    expect(bytesToHex(ss)).toBe(v.expected_ss_hex);
+  });
+
+  it.each(corpus.envelope_vectors)('decides nothing about the other slots: $name', (v) => {
+    const result = eciesSealedPoeUnwrap({
+      envelope: hybridEnvelopeFromHex(v.envelope),
+      ciphertext: hexToBytes(v.ciphertext_hex),
+      hashes: hashesFromHex(v.hashes),
+      recipientSecretKey: hexToBytes(v.recipient_secret_hex),
+    });
+    expect(
+      result.matched ? { plaintext: bytesToHex(result.plaintext) } : { reason: result.reason },
+    ).toEqual(
+      v.expected_matched ? { plaintext: v.expected_plaintext_hex } : { reason: v.expected_reason },
+    );
+  });
+
+  it.each([...corpus.recipient_key_vectors, ...modulus.xwing_invalid_recipient_pk_vectors])(
+    'refuses to seal to an invalid recipient key: $name',
+    (v) => {
+      expect(() =>
+        eciesSealedPoeWrap({
+          plaintext: new Uint8Array(1),
+          hashes: { 'sha2-256': new Uint8Array(32) },
+          recipientPublicKeys: [hexToBytes(v.recipient_public_hex)],
+          kem: v.kem ?? 'mlkem768x25519',
+        }),
+      ).toThrow(expect.objectContaining({ code: v.expected_error_code }));
+    },
+  );
+
+  it.each(['x25519', 'mlkem768x25519'] as const)(
+    'refuses to seal %s slots from repeated randomness',
+    (kem) => {
+      const seeds = [1, 2].map((b) => new Uint8Array(32).fill(b));
+      const recipientPublicKeys = seeds.map((seed) =>
+        kem === 'x25519'
+          ? x25519PublicKey({ secretKey: seed })
+          : mlkem768x25519Keygen(seed).publicKey,
+      );
+      // The hybrid ciphertext also depends on the ML-KEM key, so only the same
+      // recipient twice repeats it.
+      const recipients =
+        kem === 'x25519' ? recipientPublicKeys : [0, 0].map((i) => recipientPublicKeys[i]!);
+      const repeated = [0, 1].map(() => new Uint8Array(kem === 'x25519' ? 32 : 64).fill(9));
+      expect(() =>
+        eciesSealedPoeWrapDeterministic({
+          plaintext: new Uint8Array(1),
+          hashes: { 'sha2-256': sha256(new Uint8Array(1)) },
+          recipientPublicKeys: recipients,
+          kem,
+          cek: new Uint8Array(32).fill(7),
+          nonce: new Uint8Array(24).fill(8),
+          ephemeralSecrets: repeated,
+        }),
+      ).toThrow(expect.objectContaining({ code: 'ENC_SLOTS_DUPLICATE_KEM_MATERIAL' }));
+    },
+  );
 });
 
 // ---------------------------------------------------------------------------

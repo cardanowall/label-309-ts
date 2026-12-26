@@ -118,6 +118,68 @@ describe('RecordsNamespace.list', () => {
     expect(callUrl).not.toContain('sealed');
   });
 
+  it('sends every narrowing filter under the same query names the count route uses', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        object: 'list',
+        data: [],
+        has_more: false,
+        next_cursor: null,
+        url: '/api/v1/records',
+      }),
+    );
+    const signer = 'c'.repeat(64);
+
+    await makeClient(fetchMock).records.list({
+      signer,
+      scheme: 1,
+      fromBlock: 100,
+      toBlock: 200,
+      fromTime: '2026-01-01T00:00:00.000Z',
+      toTime: '2026-02-01T00:00:00.000Z',
+      limit: 10,
+    });
+
+    const query = new URL(String(fetchMock.mock.calls[0]![0])).searchParams;
+    expect(Object.fromEntries(query)).toEqual({
+      signer,
+      scheme: '1',
+      from_block: '100',
+      to_block: '200',
+      from_time: '2026-01-01T00:00:00.000Z',
+      to_time: '2026-02-01T00:00:00.000Z',
+      limit: '10',
+    });
+  });
+
+  it('returns a row that is not in a transaction yet with a null tx_hash and its id', async () => {
+    const pending = recordFixture({
+      tx_hash: null,
+      id: 'poe_06bqrjg0csvqfanaqexvqexvqc',
+      status: 'submitting',
+      block_height: null,
+      block_time: null,
+      num_confirmations: 0,
+    });
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        object: 'list',
+        data: [pending, recordFixture()],
+        has_more: false,
+        next_cursor: null,
+        url: '/api/v1/records',
+      }),
+    );
+
+    const out = await makeClient(fetchMock).records.list();
+
+    expect(out.data[0]!.tx_hash).toBeNull();
+    expect(out.data[0]!.id).toBe('poe_06bqrjg0csvqfanaqexvqexvqc');
+    expect(out.data[1]!.tx_hash).toBe(TX_HASH);
+    // The pending row has no block to count from; the tip comes from the other.
+    expect(out.tip_block_height).toBe(12_345_777);
+  });
+
   it('honours a gateway-supplied tip_block_height over the page-derived value', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       jsonResponse({

@@ -14,9 +14,10 @@ import { describe, expect, it } from 'vitest';
 
 import { mlkem768x25519Keygen } from '../kem/mlkem768x25519';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { eciesSealedPoeUnwrap } from './unwrap';
-import { eciesSealedPoeWrap, SEALED_POE_AEAD, type Mlkem768X25519Slot } from './wrap';
-import type { ItemHashes } from './transcript';
+import { SEALED_POE_AEAD, type Mlkem768X25519Slot } from './wrap';
+import type { ItemHashes } from './content-hashes';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(here, '../../tests/fixtures/sealed-poe');
@@ -86,15 +87,14 @@ function checkHybridWrap(corpus: HybridCorpus): void {
   }
 
   const hashes = hashesFromHex(vector.hashes);
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext: hexToBytes(vector.plaintext_hex),
     hashes,
     recipientPublicKeys,
     kem: 'mlkem768x25519',
     cek: hexToBytes(vector.cek_hex),
     nonce: hexToBytes(vector.nonce_hex),
-    eseeds: vector.eseeds_hex.map(hexToBytes),
-    skipShuffle: true,
+    ephemeralSecrets: vector.eseeds_hex.map(hexToBytes),
   });
 
   expect(out.envelope.scheme).toBe(1);

@@ -42,6 +42,11 @@ const record: PoeRecord = {
 const bytes: Uint8Array = encodePoeRecord(record);
 ```
 
+`encodePoeRecord` reads its own output back through the structural validator and throws
+`InvalidRecordError` (its `issues` are the validator's list) for a record a verifier would reject, so
+nothing invalid leaves as bytes. A record that lists a critical extension in `crit` is written only
+when the caller names that extension: `encodePoeRecord(record, { supportedCriticalExtensions })`.
+
 ### Validate any record's bytes — never throws
 
 ```ts
@@ -118,9 +123,15 @@ The package root re-exports every group. Subpath imports are available for `./sc
 
 **Encode** (`@cardanowall/poe-standard/encoder`)
 
-- `encodePoeRecord(record)` — canonical CBOR for chain submission.
-- `encodeRecordBodyForSigning(record)` — the `record_body` (full map minus `sigs`) that record-level
-  COSE_Sign1 signatures sign over.
+- `encodePoeRecord(record, options?)`: canonical CBOR for chain submission, validated as a public
+  verifier would validate it. Throws `InvalidRecordError` for a record that does not pass.
+- `encodeRecordBodyForSigning(record, options?)`: the `record_body` (full map minus `sigs`) that
+  record-level COSE_Sign1 signatures sign over, for a producer about to sign. Checked the same way;
+  signature entries are not judged, because `sigs` is removed first.
+- `encodeSignedRecordBody(record)`: the same bytes without the check, for a verifier that re-encodes
+  a record it has already validated under its own options.
+- `InvalidRecordError` (`issues`: the validator's list), `type EncodeRecordOptions`
+  (`supportedCriticalExtensions`: the critical extensions the caller implements; default none).
 
 **Validate** (`@cardanowall/poe-standard/validator`)
 
@@ -129,6 +140,8 @@ The package root re-exports every group. Subpath imports are available for `./sc
   `warnings?` / `info?`, or `valid: false` with `issues`); never throws.
 - `validateCidProfile(cid)` — offline IPFS CID-profile parser (CIDv0 and the Label 309 CIDv1 multibase
   / multicodec / multihash profile).
+- `coseKeyHoldsPrivateMaterial(bytes)` — whether a `cose_key` holds private key material, the rule
+  behind `SIG_PRIVATE_KEY_LEAKED`.
 - `type ValidationResult`, `type ValidationIssue`, `type ValidatorOptions`, `type ValidatorRole`.
 
 **Error codes** (`@cardanowall/poe-standard/error-codes`)
@@ -177,13 +190,13 @@ const record: PoeRecord = {
   items: [
     {
       hashes: { 'sha2-256': digest, 'blake2b-256': altDigest },
-      // Optional plural storage list (chunked URI arrays): ar:// , ipfs://
+      // Optional plural storage list, each URI one text string: uris: ['ar://…', 'ipfs://…']
       // Optional `enc` sealed-PoE envelope (slots or passphrase key path)
     },
   ],
   // merkle: [{ alg: 'rfc9162-sha256', root, leaf_count }],
   // supersedes: prevTxId32,
-  // sigs: [{ cose_sign1: [...] }],
+  // sigs: [{ cose_sign1: coseSign1Bytes }],
 };
 ```
 

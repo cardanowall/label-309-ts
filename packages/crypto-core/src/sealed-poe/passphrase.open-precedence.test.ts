@@ -12,7 +12,7 @@ import { argon2idV13 } from '../kdf/argon2id';
 import { passphraseSealedPoeOpen } from './passphrase';
 import { SEALED_POE_AEAD } from './wrap';
 import type { PassphraseParams, PassphraseSealedEnvelope } from './passphrase';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 // Spy on the KDF module (real implementation preserved) so the tests can
 // assert that a rejected call never reached the derivation.

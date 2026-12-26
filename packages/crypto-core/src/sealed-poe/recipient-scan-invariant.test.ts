@@ -20,12 +20,12 @@ import {
   deriveX25519KeypairFromSeed,
 } from '../seed-derive/derive';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { sealedEnvelopeFromParsed } from './envelope-from-parsed';
 import type { ParsedEnvelopeShape, ParsedSlotShape } from './envelope-from-parsed';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 import { eciesSealedPoeTrialDecrypt } from './unwrap';
 import type { TrialDecryptOnlyResult } from './unwrap';
-import { eciesSealedPoeWrap } from './wrap';
 import type { SealedEnvelope } from './wrap';
 
 function fillBytes(byte: number, length: number): Uint8Array {
@@ -168,14 +168,14 @@ describe('recipient-scan invariant — x25519', () => {
   const other = deriveX25519KeypairFromSeed(OTHER_SEED);
   // Only the envelope survives into the test: the wrap's ciphertext is
   // deliberately discarded, so nothing below can touch it.
-  const { envelope } = eciesSealedPoeWrap({
+  const { envelope } = eciesSealedPoeWrapDeterministic({
     plaintext: PLAINTEXT,
     hashes: HASHES,
     recipientPublicKeys: [other.publicKey, recipient.publicKey],
     cek: CEK,
     nonce: patternBytes(0x10, 24),
     ephemeralSecrets: [patternBytes(0x20, 32), patternBytes(0x60, 32)],
-    skipShuffle: true,
+    kem: 'x25519',
   });
   const recordBytes = encodeSealedRecord(HASHES, envelope);
 
@@ -200,15 +200,14 @@ describe('recipient-scan invariant — x25519', () => {
 describe('recipient-scan invariant — mlkem768x25519', () => {
   const recipient = deriveMlKem768X25519KeypairFromSeed(RECIPIENT_SEED);
   const other = deriveMlKem768X25519KeypairFromSeed(OTHER_SEED);
-  const { envelope } = eciesSealedPoeWrap({
+  const { envelope } = eciesSealedPoeWrapDeterministic({
     plaintext: PLAINTEXT,
     hashes: HASHES,
     recipientPublicKeys: [other.publicKey, recipient.publicKey],
     kem: 'mlkem768x25519',
     cek: CEK,
     nonce: patternBytes(0x30, 24),
-    eseeds: [patternBytes(0x21, 64), patternBytes(0x61, 64)],
-    skipShuffle: true,
+    ephemeralSecrets: [patternBytes(0x21, 64), patternBytes(0x61, 64)],
   });
   const recordBytes = encodeSealedRecord(HASHES, envelope);
 

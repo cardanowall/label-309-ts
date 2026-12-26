@@ -12,12 +12,13 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { verifyReportToDict, verifyTx } from '@cardanowall/sdk-ts/verifier';
+import { verifyTx } from '@cardanowall/sdk-ts/verifier';
 
 import {
   MainnetCorpusSchema,
   type MainnetCorpusRecord,
 } from '../nxdomain-namespace/_corpus-schema.js';
+import { referenceReportText } from '../nxdomain-namespace/_reference-report.js';
 import { stubFetchFromCorpusRecord } from '../nxdomain-namespace/_stub-fetch.js';
 
 const CORPUS_PATH =
@@ -28,23 +29,6 @@ const FIXTURES_DIR = fileURLToPath(new URL('../fixtures/verify-reports/', import
 const corpus = MainnetCorpusSchema.parse(JSON.parse(readFileSync(CORPUS_PATH, 'utf8')));
 
 const CONFORMANCE_DENY = ['operator.example', '*.operator.example', 'localhost', '127.0.0.1'];
-
-// Sort keys by UTF-16 code unit, matching the golden writer and Python's
-// `json.dumps(sort_keys=True)` exactly (never locale-sensitive).
-function sortedKeys(_key: string, value: unknown): unknown {
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
-        a < b ? -1 : a > b ? 1 : 0,
-      ),
-    );
-  }
-  return value;
-}
-
-function canonicalJson(d: Record<string, unknown>): string {
-  return JSON.stringify(d, sortedKeys, 2) + '\n';
-}
 
 function isDeniedOperatorHost(url: string): boolean {
   const h = new URL(url).hostname
@@ -135,7 +119,7 @@ describe('verify-mainnet-corpus integration', () => {
     (txHash: string, record: MainnetCorpusRecord) => {
       it('VerifyReport matches expected fixture byte-for-byte', async () => {
         const result = await verifyCorpusRecord(record);
-        const actual = canonicalJson(verifyReportToDict(result));
+        const actual = referenceReportText(result);
         const expected = readFileSync(`${FIXTURES_DIR}${txHash}.json`, 'utf8');
         expect(actual).toBe(expected);
         expect(result.verdict).toBe(record.expected_verdict);

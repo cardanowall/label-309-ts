@@ -1,6 +1,6 @@
 {
   "name": "@cardanowall/sdk-ts",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "type": "module",
   "sideEffects": false,
   "description": "CardanoWall TypeScript SDK — standalone Label 309 verifier + envelope helpers + HTTP client (browser-safe).",
@@ -29,7 +29,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "bin": {
-    "cardanowall-sdk-conformance": "dist/conformance/cli.js"
+    "cardanowall-sdk-conformance": "dist/conformance/bin.js"
   },
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
@@ -134,6 +134,16 @@
         "types": "./dist/identity/index.d.cts",
         "default": "./dist/identity/index.cjs"
       }
+    },
+    "./testing": {
+      "import": {
+        "types": "./dist/testing/index.d.ts",
+        "default": "./dist/testing/index.js"
+      },
+      "require": {
+        "types": "./dist/testing/index.d.cts",
+        "default": "./dist/testing/index.cjs"
+      }
     }
   },
   "files": [
@@ -142,7 +152,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "build": "tsup",
@@ -151,15 +161,15 @@
   "dependencies": {
     "@cardanowall/crypto-core": "workspace:*",
     "@cardanowall/poe-standard": "workspace:*",
-    "@noble/ciphers": "^2.2.0",
-    "@noble/curves": "^2.2.0",
-    "@noble/ed25519": "^3.1.0",
-    "@noble/hashes": "^2.2.0",
-    "cbor2": "^2.3.0",
-    "hash-wasm": "4.12.0",
-    "zod": "^4.4.3"
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/ed25519": "^3.3.0",
+    "@noble/hashes": "^2.5.1",
+    "cbor2": "^2.4.2",
+    "hash-wasm": "4.13.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "tsup": "^8.5.1"
+    "tsup": "^9.0.0"
   }
 }

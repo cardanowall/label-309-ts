@@ -7,9 +7,12 @@ import { describe, expect, it } from 'vitest';
 
 import { x25519PublicKey } from '../kem/x25519';
 
-import { EciesSealedPoeError, type EciesSealedPoeErrorCode } from './errors';
+import {
+  EciesSealedPoeError,
+  type EciesSealedPoeErrorCode,
+  type SealedOpenFailureReason,
+} from './errors';
 import { eciesSealedPoeTrialDecrypt, eciesSealedPoeUnwrap } from './unwrap';
-import type { UnwrapFailureReason } from './unwrap';
 import {
   eciesSealedPoeWrap,
   SEALED_POE_AEAD,
@@ -17,7 +20,7 @@ import {
   type SealedEnvelope,
   type X25519Slot,
 } from './wrap';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(here, '../../tests/fixtures/sealed-poe');
@@ -62,7 +65,7 @@ interface MatchedFalseVector {
   hashes: Record<string, string>;
   ciphertext_hex: string;
   recipient_secret_hex: string;
-  expected_reason: UnwrapFailureReason;
+  expected_reason: SealedOpenFailureReason;
 }
 
 interface RaiseVector {
@@ -174,10 +177,18 @@ describe('sealed-poe unwrap — N=3 32-byte plaintext', () => {
   });
 });
 
+// Every recipient trial-opens every slot, so 32 recipients cost about a thousand
+// constant-time X25519 operations: seconds of pure CPU on a shared CI runner.
+const QUADRATIC_UNWRAP_TIMEOUT_MS = 60_000;
+
 describe('sealed-poe unwrap — N=32 recipients', () => {
-  it('recovers plaintext for every recipient priv', () => {
-    checkPositive(loadPositive('unwrap-n32.json'));
-  });
+  it(
+    'recovers plaintext for every recipient priv',
+    { timeout: QUADRATIC_UNWRAP_TIMEOUT_MS },
+    () => {
+      checkPositive(loadPositive('unwrap-n32.json'));
+    },
+  );
 });
 
 describe('sealed-poe unwrap — shadow slot before the honest slot (pinned vector)', () => {
@@ -261,34 +272,38 @@ describe('sealed-poe unwrap — input-validation EciesSealedPoeError codes', () 
 });
 
 describe('sealed-poe unwrap — property: wrap then unwrap roundtrip N ∈ {1,3,32}', () => {
-  it('recovers plaintext for every recipient across all N', () => {
-    for (const n of [1, 3, 32] as const) {
-      const recipientPrivs: Uint8Array[] = [];
-      for (let i = 0; i < n; i++) {
-        const priv = new Uint8Array(32);
-        for (let j = 0; j < 32; j++) priv[j] = (0x10 + i * 3 + j) & 0xff;
-        recipientPrivs.push(priv);
-      }
-      const recipientPublicKeys = recipientPrivs.map((priv) =>
-        x25519PublicKey({ secretKey: priv }),
-      );
-      const plaintext = new TextEncoder().encode(`unwrap-property-N${String(n)}`);
-      const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-      const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys });
-      for (const priv of recipientPrivs) {
-        const res = eciesSealedPoeUnwrap({
-          envelope: out.envelope,
-          ciphertext: out.ciphertext,
-          hashes,
-          recipientSecretKey: priv,
-        });
-        expect(res.matched).toBe(true);
-        if (res.matched) {
-          expect(bytesToHex(res.plaintext)).toBe(bytesToHex(plaintext));
+  it(
+    'recovers plaintext for every recipient across all N',
+    { timeout: QUADRATIC_UNWRAP_TIMEOUT_MS },
+    () => {
+      for (const n of [1, 3, 32] as const) {
+        const recipientPrivs: Uint8Array[] = [];
+        for (let i = 0; i < n; i++) {
+          const priv = new Uint8Array(32);
+          for (let j = 0; j < 32; j++) priv[j] = (0x10 + i * 3 + j) & 0xff;
+          recipientPrivs.push(priv);
+        }
+        const recipientPublicKeys = recipientPrivs.map((priv) =>
+          x25519PublicKey({ secretKey: priv }),
+        );
+        const plaintext = new TextEncoder().encode(`unwrap-property-N${String(n)}`);
+        const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
+        const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, kem: 'x25519' });
+        for (const priv of recipientPrivs) {
+          const res = eciesSealedPoeUnwrap({
+            envelope: out.envelope,
+            ciphertext: out.ciphertext,
+            hashes,
+            recipientSecretKey: priv,
+          });
+          expect(res.matched).toBe(true);
+          if (res.matched) {
+            expect(bytesToHex(res.plaintext)).toBe(bytesToHex(plaintext));
+          }
         }
       }
-    }
-  });
+    },
+  );
 });
 
 describe('sealed-poe unwrap — constant-across-slots iteration count', () => {

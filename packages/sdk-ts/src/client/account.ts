@@ -13,33 +13,17 @@
 // `AccountBalance.balanceUsdMicros` — and never coerces it to a JS number, so
 // the bigint value survives without precision loss.
 
-import { readJson, throwIfNotOk } from './http-helpers';
-import type { AccountBalance, FetchImpl } from './types';
+import type { GatewayTransport } from './transport';
+import type { AccountBalance } from './types';
 
-interface ResolvedConfig {
-  readonly apiKey: string | undefined;
-  readonly baseUrl: string;
-  readonly fetch: FetchImpl;
-}
-
-function buildHeaders(apiKey: string | undefined): Headers {
-  const headers = new Headers({
-    'content-type': 'application/json',
-    accept: 'application/json',
-  });
-  if (apiKey !== undefined) headers.set('authorization', `Bearer ${apiKey}`);
-  return headers;
-}
-
-interface AccountBalanceWire {
-  readonly balance_usd_micros: string;
-}
+// Whole micro-cents; a balance can be negative, so one leading minus is allowed.
+const BALANCE_PATTERN = /^-?[0-9]+$/;
 
 export class AccountNamespace {
-  private readonly config: ResolvedConfig;
+  readonly #transport: GatewayTransport;
 
-  constructor(config: ResolvedConfig) {
-    this.config = config;
+  constructor(transport: GatewayTransport) {
+    this.#transport = transport;
   }
 
   /**
@@ -52,15 +36,13 @@ export class AccountNamespace {
    *
    * Requires authentication: 401 (UnauthorizedError) when anonymous, 403
    * (InsufficientScopeError) when the Bearer key lacks the `account:read`
-   * scope.
+   * scope. An answer whose balance is not a string of decimal digits rejects
+   * with `MalformedResponseError`, so `BigInt(balanceUsdMicros)` is always safe.
    */
   async balance(): Promise<AccountBalance> {
-    const response = await this.config.fetch(`${this.config.baseUrl}/account/balance`, {
-      method: 'GET',
-      headers: buildHeaders(this.config.apiKey),
-    });
-    await throwIfNotOk(response);
-    const body = (await readJson(response)) as AccountBalanceWire;
-    return { balanceUsdMicros: body.balance_usd_micros };
+    const reply = await this.#transport.request({ method: 'GET', path: '/account/balance' });
+    const balance = reply.string(reply.object(), 'balance_usd_micros');
+    if (!BALANCE_PATTERN.test(balance)) throw reply.malformed();
+    return { balanceUsdMicros: balance };
   }
 }

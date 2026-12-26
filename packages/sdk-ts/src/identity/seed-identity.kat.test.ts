@@ -16,7 +16,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { sha256 } from '@cardanowall/crypto-core/hash';
-import { eciesSealedPoeWrap, type SealedEnvelope } from '@cardanowall/crypto-core/sealed-poe';
+import type { SealedEnvelope } from '@cardanowall/crypto-core/sealed-poe';
+import { eciesSealedPoeWrapDeterministic } from '@cardanowall/crypto-core/testing';
 import { verifyEd25519 } from '@cardanowall/crypto-core/sig';
 import type { PoeRecord } from '@cardanowall/poe-standard';
 import { describe, expect, it } from 'vitest';
@@ -249,15 +250,14 @@ describe('seed → decrypt a HYBRID (mlkem768x25519) sealed PoE', () => {
   function wrapHybridToSeed(seedHex: string): { envelope: SealedEnvelope; ciphertext: Uint8Array } {
     const seed = hexToBytes(seedHex);
     const recipientPublicKey = deriveKeysFromSeed(seed).mlkem768x25519.publicKey;
-    const out = eciesSealedPoeWrap({
+    const out = eciesSealedPoeWrapDeterministic({
       plaintext: PLAINTEXT,
       hashes: HASHES,
       recipientPublicKeys: [recipientPublicKey],
       kem: 'mlkem768x25519',
       cek: CEK,
       nonce: NONCE,
-      eseeds: [ESEED],
-      skipShuffle: true,
+      ephemeralSecrets: [ESEED],
     });
     return { envelope: out.envelope, ciphertext: out.ciphertext };
   }

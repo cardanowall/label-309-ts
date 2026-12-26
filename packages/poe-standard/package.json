@@ -1,6 +1,6 @@
 {
   "name": "@cardanowall/poe-standard",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "type": "module",
   "sideEffects": false,
   "description": "Label 309 Proof-of-Existence record schema, canonical-CBOR encoder, and validator.",
@@ -86,7 +86,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=20.19.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "build": "tsup",
@@ -94,9 +94,9 @@
   },
   "dependencies": {
     "@cardanowall/crypto-core": "workspace:*",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "tsup": "^8.5.1"
+    "tsup": "^9.0.0"
   }
 }

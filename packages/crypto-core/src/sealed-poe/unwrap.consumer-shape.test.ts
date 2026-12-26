@@ -13,10 +13,9 @@ import {
   type TrialDecryptOnlyArgs,
   type TrialDecryptOnlyResult,
   type UnwrapArgs,
-  type UnwrapArgsMultiPriv,
 } from './unwrap';
+import type { ItemHashes } from './content-hashes';
 import { SEALED_POE_AEAD, type SealedEnvelope } from './wrap';
-import type { ItemHashes } from './transcript';
 
 interface UnlockedIdentityKeysShape {
   readonly x25519PrivateKeys: ReadonlyArray<Uint8Array>;
@@ -42,7 +41,7 @@ describe('iterator surface consumer-shape contract', () => {
       slots: [{ epk: new Uint8Array(32), wrap: new Uint8Array(48) }],
       slots_mac: new Uint8Array(32),
     };
-    const args: UnwrapArgsMultiPriv = {
+    const args: UnwrapArgs = {
       envelope,
       ciphertext: new Uint8Array(0),
       hashes: HASHES,

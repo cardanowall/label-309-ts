@@ -143,12 +143,19 @@ function recordFromJson(json: RecordJson): PoeRecord {
 describe('maximal-record-with-extension-keys (frozen byte vector)', () => {
   const record = recordFromJson(fixture.record);
 
+  // The record lists a critical extension, so its publisher declares it.
+  const options = {
+    supportedCriticalExtensions: new Set(
+      fixture.validator_options?.supportedCriticalExtensions ?? [],
+    ),
+  };
+
   it('encodePoeRecord reproduces the frozen record bytes', () => {
-    expect(bytesToHex(encodePoeRecord(record))).toBe(fixture.cbor_hex);
+    expect(bytesToHex(encodePoeRecord(record, options))).toBe(fixture.cbor_hex);
   });
 
   it('encodeRecordBodyForSigning reproduces the frozen sigs-removed body bytes', () => {
-    expect(bytesToHex(encodeRecordBodyForSigning(record))).toBe(fixture.body_cbor_hex);
+    expect(bytesToHex(encodeRecordBodyForSigning(record, options))).toBe(fixture.body_cbor_hex);
   });
 
   it('the frozen bytes validate under the fixture validator options', () => {

@@ -33,15 +33,44 @@ import { z } from 'zod';
 // string with a SINGLE issue at the position itself — the same one-issue
 // rejection every other non-map CBOR shape already receives from the object
 // parser; the validator's issue mapper then lifts it to the position's
-// canonical code by path. (`z.record` positions need no gate: Zod's record
-// parser rejects a Uint8Array outright. A map carrying non-text keys decodes
-// to a `Map` and is handled by the validator's pre-guard, not here.)
+// canonical code by path. A map with any non-text key decodes to a `Map`, whose
+// named properties are all absent; it too is one issue at the position, always
+// SCHEMA_TYPE_MISMATCH, and nothing inside it is read.
 function textKeyedMap<S extends z.ZodType>(inner: S) {
   return z
     .custom<unknown>((value) => !(value instanceof Uint8Array), {
       message: 'CBOR byte string present where a text-keyed map is required',
     })
+    .refine((value) => !(value instanceof Map), {
+      message: 'CBOR map carries a non-text key where a text-keyed map is required',
+      params: { code: 'SCHEMA_TYPE_MISMATCH' },
+    })
     .pipe(inner);
+}
+
+/** A map whose keys are all text, as the canonical decoder returns one. */
+export type TextKeyedMap = Readonly<Record<string, unknown>>;
+
+export function isTextKeyedMap(value: unknown): value is TextKeyedMap {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(value) as object | null)
+  );
+}
+
+// The two maps with open keys are checked with this instead of `z.record`, which
+// rebuilds a map key by key and loses a "__proto__" entry on the way: a record
+// carrying one would pass with that entry unseen.
+function requireTextKeyedMap(value: unknown, ctx: z.RefinementCtx): value is TextKeyedMap {
+  if (isTextKeyedMap(value)) return true;
+  ctx.addIssue({
+    code: 'invalid_type',
+    expected: 'record',
+    input: value,
+    message: 'expected a text-keyed map',
+  });
+  return false;
 }
 
 // =============================================================================
@@ -51,14 +80,23 @@ function textKeyedMap<S extends z.ZodType>(inner: S) {
 // `hashes` is a non-empty CBOR map keyed by content-hash algorithm identifier
 // (a text string from the content-hash registry) with the 32-byte digest as
 // value. The canonical decoder surfaces a text-keyed CBOR map as a plain JS
-// object — `z.record` admits any string key here. Registry membership
+// object — any string key is admitted here. Registry membership
 // (`UNSUPPORTED_HASH_ALG`), per-algorithm digest length
 // (`HASH_DIGEST_LENGTH_MISMATCH`), and the non-empty rule live in the
 // validator's domain pass.
 
 export const HashDigestSchema = z.instanceof(Uint8Array);
 
-export const HashesMapSchema = z.record(z.string(), HashDigestSchema);
+export const HashesMapSchema = z
+  .custom<Record<string, Uint8Array>>()
+  .superRefine((map: unknown, ctx) => {
+    if (!requireTextKeyedMap(map, ctx)) return;
+    for (const [alg, digest] of Object.entries(map)) {
+      if (!(digest instanceof Uint8Array)) {
+        ctx.addIssue({ code: 'custom', path: [alg], message: 'a digest must be a byte string' });
+      }
+    }
+  });
 export type HashesMap = z.infer<typeof HashesMapSchema>;
 
 // =============================================================================
@@ -156,6 +194,31 @@ export const Argon2idParamsSchema = textKeyedMap(
 );
 export type Argon2idParams = z.infer<typeof Argon2idParamsSchema>;
 
+// An absent salt is a type violation of this shape, the same code as a wrong-typed
+// one, so the code is attached here rather than read off the absence.
+const PassphraseSaltSchema = z
+  .custom<Uint8Array>((value) => value instanceof Uint8Array, {
+    message: 'passphrase.salt must be a byte string of 16..64 bytes',
+    params: { code: 'SCHEMA_TYPE_MISMATCH' },
+  })
+  .superRefine((bytes, ctx) => {
+    if (bytes.length < 16) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [],
+        message: `passphrase.salt length ${bytes.length} < 16`,
+        params: { code: 'ENC_PASSPHRASE_SALT_TOO_SHORT' },
+      });
+    } else if (bytes.length > 64) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [],
+        message: `passphrase.salt length ${bytes.length} > 64`,
+        params: { code: 'ENC_PASSPHRASE_SALT_TOO_LONG' },
+      });
+    }
+  });
+
 // Passphrase block. `alg` is open (registry membership →
 // `ENC_PASSPHRASE_ALG_UNSUPPORTED` in the domain pass); `params` is open here
 // (the domain pass narrows on the registered `alg` and emits
@@ -166,24 +229,10 @@ export const PassphraseBlockSchema = textKeyedMap(
   z
     .object({
       alg: z.string(),
-      salt: z.instanceof(Uint8Array).superRefine((bytes, ctx) => {
-        if (bytes.length < 16) {
-          ctx.addIssue({
-            code: 'custom',
-            path: [],
-            message: `passphrase.salt length ${bytes.length} < 16`,
-            params: { code: 'ENC_PASSPHRASE_SALT_TOO_SHORT' },
-          });
-        } else if (bytes.length > 64) {
-          ctx.addIssue({
-            code: 'custom',
-            path: [],
-            message: `passphrase.salt length ${bytes.length} > 64`,
-            params: { code: 'ENC_PASSPHRASE_SALT_TOO_LONG' },
-          });
-        }
+      salt: PassphraseSaltSchema,
+      params: z.custom<Record<string, unknown>>().superRefine((map: unknown, ctx) => {
+        requireTextKeyedMap(map, ctx);
       }),
-      params: z.record(z.string(), z.unknown()),
     })
     .strict(),
 );

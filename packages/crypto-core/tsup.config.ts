@@ -15,13 +15,16 @@ export default defineConfig({
     'sealed-poe': 'src/sealed-poe/index.ts',
     merkle: 'src/merkle/index.ts',
     recipient: 'src/recipient/index.ts',
+    testing: 'src/testing/index.ts',
   },
   format: ['esm', 'cjs'],
   target: 'es2024',
   platform: 'neutral',
   clean: true,
   sourcemap: true,
-  splitting: false,
+  // One chunk graph for all entries: a class imported through two entries is
+  // one object, so `instanceof` holds across them.
+  splitting: true,
   treeshake: true,
   dts: {
     compilerOptions: {

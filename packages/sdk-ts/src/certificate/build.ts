@@ -22,6 +22,13 @@ import {
   INCLUSION_CERTIFICATE_FORMAT_V1,
   METADATA_LABEL_309,
 } from './constants';
+import {
+  MAX_BLOCK_TIME,
+  blockTimeIso,
+  isBlockTime,
+  isCount,
+  isTransactionHash,
+} from './field-rules';
 import type {
   CertificateAnchor,
   CertificateMerkle,
@@ -33,12 +40,6 @@ import type {
 } from './types';
 
 const DIGEST_LENGTH = 32;
-
-// `block_time` is POSIX seconds. It must be a non-negative integer that maps to
-// a calendar year in 1..=9999, so `block_time_iso` renders the same fixed
-// `YYYY-MM-DDTHH:MM:SS.000Z` shape across every producer. 253402300800 is the
-// POSIX second of 10000-01-01T00:00:00Z (the first instant past year 9999).
-const MAX_BLOCK_TIME_EXCLUSIVE = 253_402_300_800;
 
 export interface BuildInclusionCertificateArgs {
   readonly anchor: CertificateAnchor;
@@ -58,27 +59,35 @@ export interface BuildInclusionCertificateArgs {
 /**
  * Build an inclusion certificate over the given leaves for the given targets.
  *
- * For each target this finds the leaf's index in `leaves`, computes its sibling
- * path, re-verifies the path against `merkle.root`, and records the verdict. A
- * target not present in `leaves` is still emitted as an item with
- * `verified: false` and an `error` string — the certificate stays honest about
- * misses rather than dropping them.
+ * For each target this finds the leaf's index in `leaves` (or takes the one the
+ * target names), computes its sibling path, re-verifies the path against
+ * `merkle.root`, and records the verdict. A target not present in `leaves` is
+ * still emitted as an item with `verified: false` and an `error` string — the
+ * certificate stays honest about misses rather than dropping them.
  *
  * Throws only on structural misuse of the inputs:
+ *   - `targets` is empty (a certificate proves at least one leaf),
  *   - `merkle.treeAlg` is not `"rfc9162-sha256"`,
  *   - `merkle.root` is not exactly 32 bytes,
- *   - `merkle.treeSize` does not equal `leaves.length`, or
- *   - `merkle.root` does not match the root recomputed from `leaves`.
+ *   - `merkle.treeSize` does not equal `leaves.length`,
+ *   - `merkle.root` does not match the root recomputed from `leaves`,
+ *   - `anchor.txHash` is not 64 lowercase hex characters,
+ *   - `anchor.blockTime` is outside the years 1970 to 9999, or
+ *   - `anchor.blockHeight`, `anchor.slot` or `anchor.confirmationsAtGeneration`
+ *     is given and is not an integer in 0 .. 2^53 - 1.
  */
 export function buildInclusionCertificate(
   args: BuildInclusionCertificateArgs,
 ): InclusionCertificateV1 {
   const { anchor, merkle, leaves, targets, generatedAt } = args;
 
+  // A file without items is not a certificate: every reader refuses it.
+  if (targets.length === 0) {
+    throw new Error('buildInclusionCertificate: targets is empty, there is nothing to certify');
+  }
   if (merkle.treeAlg !== CERTIFICATE_TREE_ALG) {
     throw new Error(
-      `buildInclusionCertificate: unsupported tree_alg '${String(merkle.treeAlg)}' ` +
-        `(only '${CERTIFICATE_TREE_ALG}' is supported)`,
+      `buildInclusionCertificate: unsupported merkle.treeAlg (only '${CERTIFICATE_TREE_ALG}' is supported)`,
     );
   }
   if (!(merkle.root instanceof Uint8Array) || merkle.root.length !== DIGEST_LENGTH) {
@@ -103,15 +112,23 @@ export function buildInclusionCertificate(
       'buildInclusionCertificate: merkle.root does not match the root recomputed from leaves',
     );
   }
-  if (
-    !Number.isSafeInteger(anchor.blockTime) ||
-    anchor.blockTime < 0 ||
-    anchor.blockTime >= MAX_BLOCK_TIME_EXCLUSIVE
-  ) {
+  if (typeof anchor.txHash !== 'string' || !isTransactionHash(anchor.txHash)) {
+    throw new Error('buildInclusionCertificate: anchor.txHash must be 64 lowercase hex characters');
+  }
+  if (!isBlockTime(anchor.blockTime)) {
     throw new Error(
-      `buildInclusionCertificate: anchor.blockTime ${String(anchor.blockTime)} out of range ` +
-        `[0, ${MAX_BLOCK_TIME_EXCLUSIVE}) (must map to a year in 1..=9999)`,
+      `buildInclusionCertificate: anchor.blockTime must be an integer in 0 .. ${MAX_BLOCK_TIME} ` +
+        '(POSIX seconds of the years 1970 to 9999)',
     );
+  }
+
+  for (const field of ['blockHeight', 'slot', 'confirmationsAtGeneration'] as const) {
+    const count = anchor[field];
+    if (count !== undefined && !isCount(count)) {
+      throw new Error(
+        `buildInclusionCertificate: anchor.${field} must be an integer in 0 .. 2^53 - 1`,
+      );
+    }
   }
 
   const items: InclusionCertificateItem[] = targets.map((target) =>
@@ -140,7 +157,7 @@ function buildItem(
   root: Uint8Array,
 ): InclusionCertificateItem {
   const isWellFormed = target.leaf instanceof Uint8Array && target.leaf.length === DIGEST_LENGTH;
-  const index = isWellFormed ? findLeafIndex(leaves, target.leaf) : -1;
+  const index = isWellFormed ? findLeafIndex(leaves, target) : -1;
 
   let proof: string[] = [];
   let verified = false;
@@ -149,7 +166,10 @@ function buildItem(
   if (!isWellFormed) {
     error = `leaf must be a ${DIGEST_LENGTH}-byte Uint8Array`;
   } else if (index < 0) {
-    error = 'leaf not found in the committed leaf set';
+    error =
+      target.index === undefined
+        ? 'leaf not found in the committed leaf set'
+        : 'leaf not found at the given index of the committed leaf set';
   } else {
     const sibling = merkleSha2256InclusionProof(leaves, index);
     proof = sibling.map(bytesToHex);
@@ -195,29 +215,26 @@ function makeItem(parts: {
 }
 
 /**
- * Index of the first leaf byte-equal to `target`, or -1. Equality is checked
- * with the constant-time digest comparator on equal-length 32-byte values, so a
- * non-32-byte stored leaf simply does not match.
+ * Index of the leaf the target names: the one at `target.index` when it gives
+ * one, else the first byte-equal leaf. -1 when there is no such leaf. Equality
+ * is checked with the constant-time digest comparator; the leaves are digests
+ * by now, the root was computed from them.
  */
-function findLeafIndex(leaves: ReadonlyArray<Uint8Array>, target: Uint8Array): number {
-  for (let i = 0; i < leaves.length; i++) {
-    const leaf = leaves[i];
-    if (leaf instanceof Uint8Array && leaf.length === target.length && compareCt(leaf, target)) {
-      return i;
-    }
-  }
-  return -1;
+function findLeafIndex(leaves: ReadonlyArray<Uint8Array>, target: CertificateTarget): number {
+  const { leaf, index } = target;
+  if (index === undefined) return leaves.findIndex((candidate) => compareCt(candidate, leaf));
+  const named = Number.isSafeInteger(index) ? leaves[index] : undefined;
+  return named !== undefined && compareCt(named, leaf) ? index : -1;
 }
 
 function buildAnchor(anchor: CertificateAnchor): InclusionCertificateAnchor {
-  const blockTimeIso = new Date(anchor.blockTime * 1000).toISOString();
   return {
     chain: anchor.chain,
     network: anchor.network,
     tx_hash: anchor.txHash,
     metadata_label: METADATA_LABEL_309,
     block_time: anchor.blockTime,
-    block_time_iso: blockTimeIso,
+    block_time_iso: blockTimeIso(anchor.blockTime),
     ...(anchor.blockHeight !== undefined ? { block_height: anchor.blockHeight } : {}),
     ...(anchor.slot !== undefined ? { slot: anchor.slot } : {}),
     ...(anchor.confirmationsAtGeneration !== undefined
@@ -229,7 +246,7 @@ function buildAnchor(anchor: CertificateAnchor): InclusionCertificateAnchor {
 
 function buildMerkle(merkle: CertificateMerkle): InclusionCertificateMerkle {
   return {
-    tree_alg: merkle.treeAlg,
+    tree_alg: CERTIFICATE_TREE_ALG,
     root: bytesToHex(merkle.root),
     tree_size: merkle.treeSize,
     ...(merkle.leavesListUri !== undefined ? { leaves_list_uri: merkle.leavesListUri } : {}),

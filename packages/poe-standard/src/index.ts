@@ -6,13 +6,17 @@
 //
 // The package exports:
 //   - The Zod schemas + inferred types for every wire-format role.
-//   - `encodePoeRecord(record)` / `encodeRecordBodyForSigning(record)` —
-//     canonical-CBOR encoders for chain submission and record-level signing.
+//   - `encodePoeRecord(record, options?)` / `encodeRecordBodyForSigning(record,
+//     options?)`: canonical-CBOR encoders for chain submission and record-level
+//     signing. Both validate what they wrote and throw `InvalidRecordError`.
+//     `encodeSignedRecordBody(record)` gives a verifier the signed body of a
+//     record it has already validated.
 //   - `chunkRecordBody` / `encodeLabel309Value` / `reassembleLabel309Value` —
 //     the whole-body ≤ 64-byte chunk-array transport (both directions).
 //   - `validatePoeRecord(bytes, options?)` — pure structural validator
 //     returning a discriminated `ValidationResult`; never throws.
-//   - `validateCidProfile` — the offline CID-profile parser.
+//   - `parseCid` / `validateCidProfile` — the CID profile of `ipfs://` URIs.
+//   - `quoteForMessage` — foreign text made safe to show inside a message.
 //   - `ERROR_CODES` + the per-layer views, the `ErrorCode` union, and the
 //     `SEVERITY` map, for downstream verifiers to dispatch on the canonical
 //     error-code taxonomy.
@@ -55,7 +59,13 @@ export {
   isExtensionKey,
 } from './schema';
 
-export { encodePoeRecord, encodeRecordBodyForSigning } from './encoder';
+export {
+  encodePoeRecord,
+  encodeRecordBodyForSigning,
+  encodeSignedRecordBody,
+  InvalidRecordError,
+  type EncodeRecordOptions,
+} from './encoder';
 
 export {
   chunkRecordBody,
@@ -65,18 +75,18 @@ export {
   type Label309ReassemblyResult,
 } from './carriage';
 
+export { parseCid, validateCidProfile, type ParsedCid } from './cid';
+
 export {
+  coseKeyHoldsPrivateMaterial,
   validatePoeRecord,
-  validateCidProfile,
   fetchSetUriRejection,
   isFetchSetUri,
   isArweaveTxUri,
-  DEFAULT_PASSPHRASE_PARAMS_CEILING,
   type ValidationResult,
   type ValidationIssue,
   type ValidatorOptions,
   type ValidatorRole,
-  type Argon2ParamsCeiling,
 } from './validator';
 
 export {
@@ -95,3 +105,5 @@ export {
   type VerifierErrorCode,
   type Severity,
 } from './error-codes';
+
+export { quoteForMessage } from './quote';

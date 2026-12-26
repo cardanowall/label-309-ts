@@ -18,6 +18,8 @@ export {
   validatePoeRecord,
   encodePoeRecord,
   encodeRecordBodyForSigning,
+  encodeSignedRecordBody,
+  InvalidRecordError,
   STRUCTURAL_ERROR_CODES,
   VERIFIER_ERROR_CODES,
   ERROR_CODES,
@@ -27,6 +29,7 @@ export {
 } from '@cardanowall/poe-standard';
 
 export type {
+  EncodeRecordOptions,
   ValidationResult,
   ValidationIssue,
   ValidatorOptions,
@@ -69,9 +72,8 @@ export {
 } from '@cardanowall/crypto-core/recipient';
 export type { ParsedAgeRecipient, RecipientKem } from '@cardanowall/crypto-core/recipient';
 
-// Re-export the derive primitives + types so a seed holder can compose flows
-// the high-level helpers don't cover (these were previously only reachable via
-// the private crypto-core package).
+// The seed-derivation primitives and their types, so a seed holder can compose
+// flows the high-level helpers do not cover.
 export {
   deriveEd25519KeypairFromSeed,
   deriveX25519KeypairFromSeed,

@@ -22,7 +22,12 @@
 // Reassembly happens BEFORE structural validation: `validatePoeRecord`
 // receives the concatenated body and never sees the transport wrapper.
 
-import { decodeCanonicalCbor, encodeCanonicalCbor } from '@cardanowall/crypto-core/cbor';
+import {
+  assertSingleCborItem,
+  cborItemSpans,
+  encodeCanonicalCbor,
+  readCborHead,
+} from '@cardanowall/crypto-core/cbor';
 
 import { SEVERITY, type ErrorCode } from './error-codes';
 import type { ValidationIssue } from './validator';
@@ -80,46 +85,62 @@ export type Label309ReassemblyResult =
  *     layer;
  *   - an element longer than 64 bytes is `CHUNK_TOO_LARGE`;
  *   - every other shape — a non-array value, a non-byte-string element, an
- *     indefinite-length array or element — is `MALFORMED_CBOR`.
+ *     indefinite-length array or element, bytes that are not one well-formed
+ *     CBOR item — is `MALFORMED_CBOR`.
+ *
+ * Elements are judged in order, so the first offending one decides the code. How
+ * a length is written is not judged: the canonical profile, shortest form
+ * included, binds the record body, not this wrapper.
  *
  * The input is the raw CBOR bytes of the label-309 value exactly as carried
  * in the transaction's auxiliary data.
  */
 export function reassembleLabel309Value(valueBytes: Uint8Array): Label309ReassemblyResult {
-  let decoded: unknown;
   try {
-    decoded = decodeCanonicalCbor(valueBytes);
+    assertSingleCborItem(valueBytes);
   } catch (cause) {
     return failure(
       'MALFORMED_CBOR',
       `label-309 value failed to decode: ${cause instanceof Error ? cause.message : String(cause)}`,
     );
   }
-  if (!Array.isArray(decoded)) {
+  const head = readCborHead(valueBytes, 0);
+  if (head.mt !== 4) {
     return failure(
       'MALFORMED_CBOR',
       'label-309 value must be the whole-body chunk array (a CBOR array of byte strings), regardless of body length',
     );
   }
+  if (head.indefinite) {
+    return failure('MALFORMED_CBOR', 'the label-309 chunk array has an indefinite length');
+  }
+
+  const chunks: Uint8Array[] = [];
   let total = 0;
-  for (let i = 0; i < decoded.length; i++) {
-    const element: unknown = decoded[i];
-    if (!(element instanceof Uint8Array)) {
+  for (const { start, end } of cborItemSpans(valueBytes, head)) {
+    const i = chunks.length;
+    const chunkHead = readCborHead(valueBytes, start);
+    if (chunkHead.mt !== 2) {
       return failure('MALFORMED_CBOR', `chunk array element ${i} is not a byte string`);
     }
-    if (element.length > TRANSPORT_CHUNK_MAX_BYTES) {
+    if (chunkHead.indefinite) {
+      return failure('MALFORMED_CBOR', `chunk array element ${i} has an indefinite length`);
+    }
+    const chunk = valueBytes.subarray(chunkHead.payloadStart, end);
+    if (chunk.length > TRANSPORT_CHUNK_MAX_BYTES) {
       return failure(
         'CHUNK_TOO_LARGE',
-        `chunk array element ${i} is ${element.length} bytes; the ledger caps metadata byte strings at ${TRANSPORT_CHUNK_MAX_BYTES}`,
+        `chunk array element ${i} is ${chunk.length} bytes; the ledger caps metadata byte strings at ${TRANSPORT_CHUNK_MAX_BYTES}`,
       );
     }
-    total += element.length;
+    chunks.push(chunk);
+    total += chunk.length;
   }
   const body = new Uint8Array(total);
   let offset = 0;
-  for (const element of decoded as ReadonlyArray<Uint8Array>) {
-    body.set(element, offset);
-    offset += element.length;
+  for (const chunk of chunks) {
+    body.set(chunk, offset);
+    offset += chunk.length;
   }
   return { ok: true, body };
 }

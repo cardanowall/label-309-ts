@@ -38,6 +38,13 @@
 // flag and substitute `Sig_structure[3]` with `Blake2b-224(to_sign)` before
 // strict Ed25519 verification.
 //
+// Assembly checks the signature it is handed. The signature is made somewhere
+// this module cannot see (another process, a device, another machine), and a
+// record carrying a signature that does not verify is worthless once it is on
+// chain: the anchoring is paid for and cannot be undone. So a wrong key, a
+// signature over other bytes, or a corrupted transfer is refused here, before
+// the record can be published.
+//
 // Privacy contract: the SDK never sees, stores, logs, or transmits any byte
 // string that contains the integrator's Ed25519 private signing key. The
 // integrator's signer handles the seed; this module touches only the 32-byte
@@ -51,18 +58,18 @@ import { encodeCanonicalCbor, type CanonicalCborValue } from '@cardanowall/crypt
 import {
   CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES,
   buildLabel309SigStructure,
-  buildSigStructure,
   encodeCoseSign1,
   type CoseHeader,
 } from '@cardanowall/crypto-core/cose';
 import { blake2b224 } from '@cardanowall/crypto-core/hash';
+import { verifyEd25519 } from '@cardanowall/crypto-core/sig';
 import {
   encodeRecordBodyForSigning,
+  type EncodeRecordOptions,
   type PoeRecord,
   type SigEntry,
 } from '@cardanowall/poe-standard';
 
-const EMPTY_BYTES = new Uint8Array(0);
 const ED25519_PUBLIC_KEY_LENGTH = 32;
 const ED25519_SIGNATURE_LENGTH = 64;
 
@@ -74,7 +81,8 @@ function cloneToOwnedBuffer(src: Uint8Array): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-export type OffHostSignErrorCode = 'INVALID_PUBKEY_LENGTH' | 'INVALID_SIGNATURE_LENGTH';
+export type OffHostSignErrorCode =
+  'INVALID_PUBKEY_LENGTH' | 'INVALID_SIGNATURE_LENGTH' | 'SIGNATURE_INVALID';
 
 export class OffHostSignError extends Error {
   readonly code: OffHostSignErrorCode;
@@ -89,6 +97,11 @@ export class OffHostSignError extends Error {
 export interface PrepareSigStructureArgs {
   readonly record: PoeRecord;
   readonly signerPubkey: Uint8Array;
+  /**
+   * The critical extensions this signer implements. A record that names any
+   * other in `crit` is refused, as a verifier would refuse it.
+   */
+  readonly supportedCriticalExtensions?: ReadonlySet<string>;
 }
 
 export interface PrepareSigStructureResult {
@@ -100,9 +113,7 @@ export interface PrepareSigStructureHashedResult extends PrepareSigStructureResu
   readonly toSignHashBytes: Uint8Array;
 }
 
-export interface AssembleCoseSign1Args {
-  readonly record: PoeRecord;
-  readonly signerPubkey: Uint8Array;
+export interface AssembleCoseSign1Args extends PrepareSigStructureArgs {
   readonly signature: Uint8Array;
 }
 
@@ -111,15 +122,47 @@ export interface AssembleCoseSign1Result {
   readonly sigEntry: SigEntry;
 }
 
+function encodeOptionsOf(args: PrepareSigStructureArgs): EncodeRecordOptions {
+  return args.supportedCriticalExtensions === undefined
+    ? {}
+    : { supportedCriticalExtensions: args.supportedCriticalExtensions };
+}
+
 // `to_sign = utf8("cardano-poe-record-sig-v1") || canonical_cbor(record_body_minus_sigs)`.
 // The first 25 bytes are byte-pinned to the prefix constant; bytes 25..end
 // are the canonical CBOR of the record body with `sigs` removed.
-export function buildToSign(record: PoeRecord): Uint8Array {
-  const body = encodeRecordBodyForSigning(record);
-  const out = new Uint8Array(CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES.length + body.length);
+function toSignOf(recordBodyCbor: Uint8Array): Uint8Array {
+  const out = new Uint8Array(CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES.length + recordBodyCbor.length);
   out.set(CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES, 0);
-  out.set(body, CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES.length);
+  out.set(recordBodyCbor, CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES.length);
   return out;
+}
+
+export function buildToSign(record: PoeRecord, options: EncodeRecordOptions = {}): Uint8Array {
+  return toSignOf(encodeRecordBodyForSigning(record, options));
+}
+
+// The checks both assemble functions make on their inputs: the two lengths, then
+// the signature itself against the exact bytes the signer was asked to sign.
+function assertSignatureVerifies(args: AssembleCoseSign1Args, sigStructureBytes: Uint8Array): void {
+  if (args.signature.length !== ED25519_SIGNATURE_LENGTH) {
+    throw new OffHostSignError(
+      'INVALID_SIGNATURE_LENGTH',
+      `signature must be 64 bytes (Ed25519 raw signature), got ${args.signature.length}`,
+    );
+  }
+  if (
+    !verifyEd25519({
+      signature: args.signature,
+      message: sigStructureBytes,
+      publicKey: args.signerPubkey,
+    })
+  ) {
+    throw new OffHostSignError(
+      'SIGNATURE_INVALID',
+      'signature does not verify against signerPubkey over the Sig_structure of this record',
+    );
+  }
 }
 
 // Path-1 protected header canonical CBOR for `{1: -8, 4: <signerPubkey>}`.
@@ -148,7 +191,7 @@ export function prepareSigStructure(args: PrepareSigStructureArgs): PrepareSigSt
     );
   }
   const { protectedHeaderBytes } = encodePath1ProtectedHeader(args.signerPubkey);
-  const recordBodyCbor = encodeRecordBodyForSigning(args.record);
+  const recordBodyCbor = encodeRecordBodyForSigning(args.record, encodeOptionsOf(args));
   const sigStructureBytes = buildLabel309SigStructure({
     bodyProtectedBytes: protectedHeaderBytes,
     recordBodyCbor,
@@ -159,20 +202,11 @@ export function prepareSigStructure(args: PrepareSigStructureArgs): PrepareSigSt
 // Assembles `COSE_Sign1 = [ protected_bytes, unprotected_map, null, signature ]`
 // (detached payload, `alg = -8`, protected `kid = signerPubkey`) and emits a
 // path-1-only `{cose_sign1}` `sigs[i]` entry carrying the whole blob as one
-// byte string.
+// byte string. Throws `OffHostSignError` with code `SIGNATURE_INVALID` when the
+// signature does not verify over `prepareSigStructure(...)` of the same record
+// and key.
 export function assembleCoseSign1(args: AssembleCoseSign1Args): AssembleCoseSign1Result {
-  if (args.signerPubkey.length !== ED25519_PUBLIC_KEY_LENGTH) {
-    throw new OffHostSignError(
-      'INVALID_PUBKEY_LENGTH',
-      `signerPubkey must be 32 bytes (Ed25519 raw public key), got ${args.signerPubkey.length}`,
-    );
-  }
-  if (args.signature.length !== ED25519_SIGNATURE_LENGTH) {
-    throw new OffHostSignError(
-      'INVALID_SIGNATURE_LENGTH',
-      `signature must be 64 bytes (Ed25519 raw signature), got ${args.signature.length}`,
-    );
-  }
+  assertSignatureVerifies(args, prepareSigStructure(args).sigStructureBytes);
   const { protectedHeader } = encodePath1ProtectedHeader(args.signerPubkey);
   const coseSign1Bytes = encodeCoseSign1({
     protectedHeader,
@@ -202,33 +236,27 @@ export function prepareSigStructureHashed(
     );
   }
   const { protectedHeaderBytes } = encodePath1ProtectedHeader(args.signerPubkey);
-  const toSign = buildToSign(args.record);
-  const toSignHashBytes = blake2b224(toSign);
-  const sigStructureBytes = buildSigStructure({
-    context: 'Signature1',
+  const recordBodyCbor = encodeRecordBodyForSigning(args.record, encodeOptionsOf(args));
+  // The structure comes from the builder the verifier checks against.
+  const sigStructureBytes = buildLabel309SigStructure({
     bodyProtectedBytes: protectedHeaderBytes,
-    externalAad: EMPTY_BYTES,
-    payload: toSignHashBytes,
+    recordBodyCbor,
+    hashed: true,
   });
-  return { sigStructureBytes, protectedHeaderBytes, toSignHashBytes };
+  return {
+    sigStructureBytes,
+    protectedHeaderBytes,
+    toSignHashBytes: blake2b224(toSignOf(recordBodyCbor)),
+  };
 }
 
 // Assemble hashed-mode COSE_Sign1. The unprotected header carries
 // `"hashed": true` (text key), signalling to the verifier that the
-// Blake2b-224 substitution applies.
+// Blake2b-224 substitution applies. Throws `OffHostSignError` with code
+// `SIGNATURE_INVALID` when the signature does not verify over
+// `prepareSigStructureHashed(...)` of the same record and key.
 export function assembleCoseSign1Hashed(args: AssembleCoseSign1Args): AssembleCoseSign1Result {
-  if (args.signerPubkey.length !== ED25519_PUBLIC_KEY_LENGTH) {
-    throw new OffHostSignError(
-      'INVALID_PUBKEY_LENGTH',
-      `signerPubkey must be 32 bytes (Ed25519 raw public key), got ${args.signerPubkey.length}`,
-    );
-  }
-  if (args.signature.length !== ED25519_SIGNATURE_LENGTH) {
-    throw new OffHostSignError(
-      'INVALID_SIGNATURE_LENGTH',
-      `signature must be 64 bytes (Ed25519 raw signature), got ${args.signature.length}`,
-    );
-  }
+  assertSignatureVerifies(args, prepareSigStructureHashed(args).sigStructureBytes);
   const { protectedHeader } = encodePath1ProtectedHeader(args.signerPubkey);
   const unprotectedHeader: CoseHeader = new Map<number | string, unknown>([['hashed', true]]);
   const coseSign1Bytes = encodeCoseSign1({

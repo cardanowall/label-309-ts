@@ -27,8 +27,9 @@ import {
   type TrialDecryptOnlyResult,
   type UnwrapResult,
 } from './unwrap';
-import { eciesSealedPoeWrap, type SealedEnvelope, type X25519Slot } from './wrap';
-import type { ItemHashes } from './transcript';
+import { eciesSealedPoeWrapDeterministic } from '../testing';
+import { type SealedEnvelope, type X25519Slot } from './wrap';
+import type { ItemHashes } from './content-hashes';
 
 function hexToBytes(hex: string): Uint8Array {
   const out = new Uint8Array(hex.length / 2);
@@ -59,6 +60,13 @@ const LOW_ORDER_EPKS: ReadonlyArray<{ name: string; epk: Uint8Array }> = [
     epk: hexToBytes('ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f'),
   },
 ];
+
+// Fixed secrets for two recipients: with them the slots keep recipient order.
+const FIXED_SECRETS = {
+  cek: new Uint8Array(32).fill(0xa5),
+  nonce: new Uint8Array(24).fill(0x5a),
+  ephemeralSecrets: [new Uint8Array(32).fill(0x71), new Uint8Array(32).fill(0x72)],
+};
 
 function deterministicPriv(seed: number): Uint8Array {
   const priv = new Uint8Array(32);
@@ -101,8 +109,14 @@ function buildEnvelopeWithLowOrderSlot(lowOrderEpk: Uint8Array): {
   ];
   const plaintext = new TextEncoder().encode('low-order-epk-regression');
   const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-  // skipShuffle keeps slot order deterministic so we know which slot to clobber.
-  const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, skipShuffle: true });
+  // Fixed secrets keep the slots in recipient order, so we know which slot to clobber.
+  const out = eciesSealedPoeWrapDeterministic({
+    plaintext,
+    hashes,
+    recipientPublicKeys,
+    kem: 'x25519',
+    ...FIXED_SECRETS,
+  });
   if (out.envelope.kem !== 'x25519') throw new Error('expected x25519 envelope');
 
   // Clobber the SECOND slot's epk with the low-order point. The first slot is
@@ -136,11 +150,12 @@ function buildAllLowOrderEnvelope(lowOrderEpk: Uint8Array): {
     x25519PublicKey({ secretKey: deterministicPriv(0x11) }),
     x25519PublicKey({ secretKey: deterministicPriv(0x55) }),
   ];
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext,
     hashes,
     recipientPublicKeys,
-    skipShuffle: true,
+    ...FIXED_SECRETS,
+    kem: 'x25519',
   });
   if (out.envelope.kem !== 'x25519') throw new Error('expected x25519 envelope');
   // Every slot carries a low-order epk, but the two slots use DISTINCT low-order

@@ -44,7 +44,8 @@ describe('publishSealed — chunkBytes plumbs into the resumable session create'
     'sends the requested chunk_bytes when the ciphertext exceeds the threshold',
     { timeout: 60_000 },
     async () => {
-      let sessionCreateBody: { chunk_bytes: number; total_bytes: number } | undefined;
+      let sessionCreateBody:
+        { chunk_bytes: number; total_bytes: number; sha256: string } | undefined;
       const arUri = `ar://${'C'.repeat(43)}`;
 
       const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit): Promise<Response> => {
@@ -56,6 +57,7 @@ describe('publishSealed — chunkBytes plumbs into the resumable session create'
           sessionCreateBody = JSON.parse(init!.body as string) as {
             chunk_bytes: number;
             total_bytes: number;
+            sha256: string;
           };
           // Create-time dedup short-circuit: the URI resolves with no chunk
           // PUTs, so the test exercises only the create negotiation.
@@ -63,7 +65,7 @@ describe('publishSealed — chunkBytes plumbs into the resumable session create'
             {
               deduplicated: true,
               uri: arUri,
-              sha256: '00'.repeat(32),
+              sha256: sessionCreateBody.sha256,
               bytes: sessionCreateBody.total_bytes,
               charged_usd_micros: 0,
             },

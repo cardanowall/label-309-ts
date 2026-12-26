@@ -329,11 +329,10 @@ describe('verifyInclusion negative cases', () => {
     expect(merkleSha2256VerifyInclusion(leaves[2] as Uint8Array, 2, 4, proof, root)).toBe(false);
   });
 
-  it('throws RangeError when index is out of range for treeSize', () => {
+  it('answers false for an index at or past the tree size', () => {
     const proof = merkleSha2256InclusionProof(leaves, 1);
-    expect(() => merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, 4, 4, proof, root)).toThrow(
-      RangeError,
-    );
+    expect(merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, 4, 4, proof, root)).toBe(false);
+    expect(merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, 5, 4, proof, root)).toBe(false);
   });
 
   it('rejects non-32-byte leaf, root, or sibling input', () => {
@@ -379,38 +378,35 @@ describe('CVE-2012-2459 prevention — leaf and internal-node prefixes differ', 
 // === Tree-size / index range guard ===
 // The verify fold uses 32-bit `>>> 1` arithmetic, so a tree_size at or above
 // 2^32 would truncate inside the fold and could let a forged proof verify. The
-// primitives reject the out-of-range domain up front (RangeError) rather than
-// fold it. The on-chain commitment caps leaf_count at 2^32 - 1.
+// verifier settles the range before the first hash and answers false outside
+// it; the proof builder, which is handed a tree it holds in memory, throws.
+// The on-chain commitment caps leaf_count at 2^32 - 1.
 describe('tree-size / index range guard', () => {
   const MAX = 0xffffffff;
   const leaves = [leafD(0), leafD(1), leafD(2), leafD(3)];
   const root = merkleSha2256Root(leaves);
+  const proof = merkleSha2256InclusionProof(leaves, 1);
+  const leaf = leaves[1] as Uint8Array;
 
-  it('throws when treeSize reaches 2^32 (the 32-bit fold boundary)', () => {
-    const proof = merkleSha2256InclusionProof(leaves, 1);
-    expect(() =>
-      merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, 0, MAX + 1, proof, root),
-    ).toThrow(RangeError);
+  it('verifies the proof it is about to bend', () => {
+    expect(merkleSha2256VerifyInclusion(leaf, 1, 4, proof, root)).toBe(true);
   });
 
-  it('throws on a treeSize beyond the safe-integer range', () => {
-    const proof = merkleSha2256InclusionProof(leaves, 1);
-    expect(() =>
-      merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, 0, Number.MAX_VALUE, proof, root),
-    ).toThrow(RangeError);
-  });
-
-  it('throws on a non-integer or negative treeSize / index', () => {
-    const proof = merkleSha2256InclusionProof(leaves, 1);
-    expect(() => merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, 1, 0, proof, root)).toThrow(
-      RangeError,
-    );
-    expect(() => merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, -1, 4, proof, root)).toThrow(
-      RangeError,
-    );
-    expect(() =>
-      merkleSha2256VerifyInclusion(leaves[1] as Uint8Array, 1.5, 4, proof, root),
-    ).toThrow(RangeError);
+  it.each([
+    ['a tree size of 2^32, the 32-bit fold boundary', 1, MAX + 1],
+    ['a tree size that wraps to 4 in 32 bits', 1, 2 ** 32 + 4],
+    ['a tree size beyond the safe-integer range', 1, Number.MAX_VALUE],
+    ['a tree size of zero', 0, 0],
+    ['a negative tree size', 1, -4],
+    ['a fractional tree size', 1, 4.5],
+    ['a tree size that is not a number', 1, Number.NaN],
+    ['an infinite tree size', 1, Number.POSITIVE_INFINITY],
+    ['a negative index', -1, 4],
+    ['a fractional index', 1.5, 4],
+    ['an index that wraps to 1 in 32 bits', 2 ** 32 + 1, 4],
+    ['an index that is not a number', Number.NaN, 4],
+  ])('answers false, without throwing, for %s', (_name, index, treeSize) => {
+    expect(merkleSha2256VerifyInclusion(leaf, index, treeSize, proof, root)).toBe(false);
   });
 
   it('throws from the proof builder when index is out of range', () => {

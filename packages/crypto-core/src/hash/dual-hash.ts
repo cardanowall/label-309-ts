@@ -15,16 +15,34 @@ export function dualHash(input: Uint8Array): DualHashOutput {
   };
 }
 
-export async function dualHashStream(source: AsyncIterable<Uint8Array>): Promise<DualHashOutput> {
+/**
+ * Both digests of bytes that arrive piece by piece, in whatever way they
+ * arrive: over several requests, with pauses, read back from storage first.
+ */
+export interface DualHasher {
+  update(chunk: Uint8Array): void;
+  /** The digests of everything fed so far. Call once, after the last piece. */
+  digest(): DualHashOutput;
+}
+
+export async function createDualHasher(): Promise<DualHasher> {
   const [sha, blake] = await Promise.all([createSHA256(), createBLAKE2b(256)]);
   sha.init();
   blake.init();
-  for await (const chunk of source) {
-    sha.update(chunk);
-    blake.update(chunk);
-  }
   return {
-    sha256: sha.digest('binary') as Uint8Array,
-    blake2b256: blake.digest('binary') as Uint8Array,
+    update(chunk) {
+      sha.update(chunk);
+      blake.update(chunk);
+    },
+    digest: () => ({
+      sha256: sha.digest('binary') as Uint8Array,
+      blake2b256: blake.digest('binary') as Uint8Array,
+    }),
   };
+}
+
+export async function dualHashStream(source: AsyncIterable<Uint8Array>): Promise<DualHashOutput> {
+  const hasher = await createDualHasher();
+  for await (const chunk of source) hasher.update(chunk);
+  return hasher.digest();
 }

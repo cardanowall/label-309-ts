@@ -56,3 +56,32 @@ export function x25519Ecdh(opts: X25519EcdhOpts): Uint8Array {
     throw e;
   }
 }
+
+/**
+ * X25519 as the total function of RFC 7748 §5: a small-order peer point yields
+ * the all-zero shared secret instead of an error.
+ *
+ * Only for constructions that define what an all-zero result means. X-Wing mixes
+ * it with the ML-KEM secret; everything else MUST use `x25519Ecdh`, which
+ * rejects it. The branch depends on the peer's public point alone, never on the
+ * secret scalar.
+ */
+export function x25519EcdhUnchecked(opts: X25519EcdhOpts): Uint8Array {
+  try {
+    return x25519Ecdh(opts);
+  } catch (e) {
+    if (e instanceof X25519LowOrderPointError) return new Uint8Array(32);
+    throw e;
+  }
+}
+
+// Clamping makes every X25519 scalar a multiple of the cofactor, so any scalar
+// sends a small-order point, and only such a point, to zero.
+const PROBE_SCALAR = new Uint8Array(32).fill(1);
+
+/** Whether a 32-byte X25519 public key is a small-order point no key generation can produce. */
+export function isLowOrderX25519PublicKey(publicKey: Uint8Array): boolean {
+  return x25519EcdhUnchecked({ secretKey: PROBE_SCALAR, theirPublicKey: publicKey }).every(
+    (b) => b === 0,
+  );
+}

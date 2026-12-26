@@ -11,10 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { describe, expect, it } from 'vitest';
 
+import { passphraseSealedPoeSealDeterministic } from '../testing';
+
 import { EciesSealedPoeError, type EciesSealedPoeErrorCode } from './errors';
-import { passphraseSealedPoeOpen, passphraseSealedPoeSeal } from './passphrase';
+import { passphraseSealedPoeOpen } from './passphrase';
 import type { PassphraseSealedEnvelope } from './passphrase';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 // Floor-valued Argon2id params keep the per-test KDF cost bounded while staying
 // construction-conformant.
@@ -31,7 +33,7 @@ function fillBytes(b: number, n: number): Uint8Array {
 
 describe('passphrase sealed PoE — seal/open', () => {
   it('roundtrips, with the 32-byte commitment prepended inside the blob', async () => {
-    const sealed = await passphraseSealedPoeSeal({
+    const sealed = await passphraseSealedPoeSealDeterministic({
       plaintext: PLAINTEXT,
       hashes: HASHES,
       passphrase: PASSPHRASE,
@@ -119,7 +121,7 @@ describe('passphrase sealed PoE — seal/open', () => {
   }, 120_000);
 
   it('normalization-equivalent passphrases derive the same CEK (NFKC + whitespace collapse + trim)', async () => {
-    const sealed = await passphraseSealedPoeSeal({
+    const sealed = await passphraseSealedPoeSealDeterministic({
       plaintext: PLAINTEXT,
       hashes: HASHES,
       passphrase: 'Á café　 ', // decomposed Á + ideographic space + trailing space
@@ -137,9 +139,9 @@ describe('passphrase sealed PoE — seal/open', () => {
   }, 120_000);
 
   it('a blob below the 48-byte floor is the generic failure before any KDF-independent work', async () => {
-    const sealed = await passphraseSealedPoeSeal({
+    const sealed = await passphraseSealedPoeSealDeterministic({
       plaintext: new Uint8Array(0),
-      hashes: HASHES,
+      hashes: { 'sha2-256': sha256(new Uint8Array(0)) },
       passphrase: PASSPHRASE,
       salt: fillBytes(0x77, 16),
       params: PARAMS,
@@ -161,57 +163,62 @@ describe('passphrase sealed PoE — seal/open', () => {
 describe('passphrase sealed PoE — input validation', () => {
   it('rejects a whitespace-only passphrase (ENC_PASSPHRASE_EMPTY) before any KDF work', async () => {
     await expect(
-      passphraseSealedPoeSeal({
+      passphraseSealedPoeSealDeterministic({
         plaintext: PLAINTEXT,
         hashes: HASHES,
         passphrase: ' \t 　 ',
         salt: fillBytes(0x01, 16),
         params: PARAMS,
+        nonce: new Uint8Array(24).fill(0x10),
       }),
     ).rejects.toMatchObject({ code: 'ENC_PASSPHRASE_EMPTY' });
   });
 
   it('rejects sub-floor Argon2id params (ENC_PASSPHRASE_ARGON2_PARAMS_TOO_LOW)', async () => {
     await expect(
-      passphraseSealedPoeSeal({
+      passphraseSealedPoeSealDeterministic({
         plaintext: PLAINTEXT,
         hashes: HASHES,
         passphrase: PASSPHRASE,
         salt: fillBytes(0x01, 16),
         params: { m: 8, t: 1, p: 1 },
+        nonce: new Uint8Array(24).fill(0x10),
       }),
     ).rejects.toMatchObject({ code: 'ENC_PASSPHRASE_ARGON2_PARAMS_TOO_LOW' });
   });
 
   it('rejects an out-of-range salt (ENC_PASSPHRASE_SALT_TOO_SHORT / _LONG)', async () => {
     await expect(
-      passphraseSealedPoeSeal({
+      passphraseSealedPoeSealDeterministic({
         plaintext: PLAINTEXT,
         hashes: HASHES,
         passphrase: PASSPHRASE,
         salt: fillBytes(0x01, 15),
         params: PARAMS,
+        nonce: new Uint8Array(24).fill(0x10),
       }),
     ).rejects.toMatchObject({ code: 'ENC_PASSPHRASE_SALT_TOO_SHORT' });
     await expect(
-      passphraseSealedPoeSeal({
+      passphraseSealedPoeSealDeterministic({
         plaintext: PLAINTEXT,
         hashes: HASHES,
         passphrase: PASSPHRASE,
         salt: fillBytes(0x01, 65),
         params: PARAMS,
+        nonce: new Uint8Array(24).fill(0x10),
       }),
     ).rejects.toMatchObject({ code: 'ENC_PASSPHRASE_SALT_TOO_LONG' });
   });
 
   it('rejects an empty hashes map (ENC_REQUIRES_CONTENT_HASH)', async () => {
     await expect(
-      passphraseSealedPoeSeal({
+      passphraseSealedPoeSealDeterministic({
         plaintext: PLAINTEXT,
         hashes: {},
         passphrase: PASSPHRASE,
         salt: fillBytes(0x01, 16),
         params: PARAMS,
+        nonce: new Uint8Array(24).fill(0x10),
       }),
     ).rejects.toMatchObject({ code: 'ENC_REQUIRES_CONTENT_HASH' });
   });
@@ -308,7 +315,7 @@ describe('passphrase sealed PoE — pinned conformance vector (passphrase-n1.jso
   it('reproduces the blob byte-for-byte and round-trips it', async () => {
     const { vector } = loadFixture<PassphraseN1Corpus>('passphrase-n1.json');
     const hashes = hashesFromHex(vector.hashes);
-    const sealed = await passphraseSealedPoeSeal({
+    const sealed = await passphraseSealedPoeSealDeterministic({
       plaintext: hexToBytes(vector.plaintext_hex),
       hashes,
       passphrase: vector.passphrase,

@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { sha256 } from '@cardanowall/crypto-core/hash';
 import { mlkem768x25519Keygen, x25519PublicKey } from '@cardanowall/crypto-core/kem';
 import { eciesSealedPoeUnwrap } from '@cardanowall/crypto-core/sealed-poe';
+import { getPublicKeyEd25519, signEd25519 } from '@cardanowall/crypto-core/sig';
 import { deriveX25519KeypairFromSeed } from '@cardanowall/crypto-core/seed-derive';
 import { encodePoeRecord, validatePoeRecord, type PoeRecord } from '@cardanowall/poe-standard';
 
@@ -28,7 +29,6 @@ import {
   encodeSealedRecord,
   preparedSealFromJson,
   preparedSealToJson,
-  publishSealed,
   sealPrepare,
   sealPrepareWithRng,
   sealedRecord,
@@ -74,8 +74,22 @@ function freshQuoteBody(amount: string) {
   return quoteBody(QUOTE_ID, amount, FRESH_EXPIRY);
 }
 
-function uploadSuccessBody(uri: string) {
-  return { uploads: [{ idx: 0, ok: true, uri, sha256: '00'.repeat(32), bytes: 1 }] };
+type Answer = Response | ((init: RequestInit) => Response | Promise<Response>);
+
+/** Answers an upload the way a gateway does: with the digest of the bytes it was sent. */
+function stored(uri: string): (init: RequestInit) => Promise<Response> {
+  return async (init) => {
+    const file = (init.body as FormData).get('file_0') as Blob;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    return jsonResponse(
+      {
+        uploads: [
+          { idx: 0, ok: true, uri, sha256: bytesToHex(sha256(bytes)), bytes: bytes.length },
+        ],
+      },
+      200,
+    );
+  };
 }
 
 function makeClient(fetchMock: ReturnType<typeof vi.fn>): Label309Client {
@@ -86,11 +100,11 @@ function makeClient(fetchMock: ReturnType<typeof vi.fn>): Label309Client {
   });
 }
 
-function queuedFetch(responses: Response[]): ReturnType<typeof vi.fn> {
-  return vi.fn(async (): Promise<Response> => {
-    const next = responses.shift();
+function queuedFetch(answers: Answer[]): ReturnType<typeof vi.fn> {
+  return vi.fn(async (_url: unknown, init: RequestInit): Promise<Response> => {
+    const next = answers.shift();
     if (next === undefined) throw new Error('unexpected extra request');
-    return next;
+    return typeof next === 'function' ? next(init) : next;
   });
 }
 
@@ -207,11 +221,6 @@ describe('sealPrepare / sealPrepareWithRng', () => {
     for (const item of a.items) {
       expect(item.itemId).toBe(bytesToHex(sha256(item.ciphertext())));
     }
-    // The per-item upload idempotency key is derived from the fingerprint.
-    for (let index = 0; index < a.items.length; index++) {
-      expect(a.uploadIdempotencyKey(index)).toBe(`seal1-${a.preparedSha256.slice(0, 32)}-${index}`);
-    }
-    expect(() => a.uploadIdempotencyKey(2)).toThrow(RangeError);
   });
 
   it('the secure entry point draws fresh randomness on every call', () => {
@@ -303,6 +312,48 @@ describe('prepared_seal_json_v1', () => {
     expect(() => preparedSealFromJson(JSON.stringify(document))).toThrow(
       expect.objectContaining({ code: 'INVALID' }) as Error,
     );
+  });
+});
+
+describe('prepared_seal_json_v1: the bounds of an envelope', () => {
+  // A seal keeps to them, and every recipient refuses an envelope above them,
+  // so a document that breaks one must fail before anything is stored.
+  const withSlots = (kem: 'x25519' | 'mlkem768x25519', count: number): string => {
+    const recipients =
+      kem === 'x25519'
+        ? x25519Recipients(1)
+        : [mlkem768x25519Keygen(new Uint8Array(32).fill(5)).publicKey];
+    const prepared = sealPrepareWithRng(
+      { items: [{ content: 'bounds' }], recipients, kem },
+      counterRng(0),
+    );
+    const document = JSON.parse(preparedSealToJson(prepared)) as Record<string, unknown>;
+    const items = document['items'] as Array<{ envelope: { slots: unknown[] } }>;
+    const slot = items[0]!.envelope.slots[0]!;
+    items[0]!.envelope.slots = Array.from({ length: count }, () => slot);
+    document['prepared_sha256'] = recomputedFingerprint(document);
+    return canonicalize(document);
+  };
+
+  it.each([
+    ['more slots than an envelope may hold', 'x25519', 1025, /at most 1024 slots/],
+    ['more bytes than an envelope may take', 'x25519', 696, /at most 65536 bytes/],
+    ['more bytes with the hybrid KEM', 'mlkem768x25519', 56, /at most 65536 bytes/],
+  ] as const)('refuses %s', (_, kem, count, message) => {
+    expect(() => preparedSealFromJson(withSlots(kem, count))).toThrow(
+      expect.objectContaining({
+        code: 'INVALID',
+        message: expect.stringMatching(message) as string,
+      }) as Error,
+    );
+  });
+
+  it.each([
+    ['x25519', 695],
+    ['mlkem768x25519', 55],
+  ] as const)('reads the largest %s envelope within them', (kem, count) => {
+    const parsed = preparedSealFromJson(withSlots(kem, count));
+    expect(parsed.items[0]!.envelope().slots).toHaveLength(count);
   });
 });
 
@@ -423,11 +474,11 @@ describe('PoeNamespace.quotePreparedSeal', () => {
     expect(requestUrl(fetchMock, 0)).toBe('https://cardanowall.com/api/v1/poe/quote');
 
     const sent = requestJson(fetchMock, 0);
-    // Storage side: the exact ciphertext total. Recipient side: one slot per
-    // recipient per item.
-    let ciphertextTotal = 0;
-    for (const item of prepared.items) ciphertextTotal += item.ciphertext().length;
-    expect(sent['file_bytes_total']).toBe(ciphertextTotal);
+    // Storage side: the exact size of every ciphertext, since storage is
+    // charged per file. Recipient side: one slot per recipient per item.
+    const sizes = prepared.items.map((item) => item.ciphertext().length);
+    expect(sent['file_sizes']).toEqual(sizes);
+    expect(sent['file_bytes_total']).toBe(sizes.reduce((total, size) => total + size, 0));
     expect(sent['recipient_count']).toBe(4);
     // Record side: an upper bound of the real encoded record with real URIs.
     const actual = (await encodeSealedRecord(prepared, [arUri('0'), arUri('1')])).length;
@@ -440,14 +491,14 @@ describe('PoeNamespace.quotePreparedSeal', () => {
 // =============================================================================
 
 describe('PoeNamespace.submitSealed', () => {
-  it('uploads each item under its deterministic key and publishes the archived bytes', async () => {
+  it('uploads each item and publishes the archived bytes, with no idempotency key of its own', async () => {
     const prepared = deterministicPrepared(['first plaintext', 'second plaintext'], 1);
     const uriA = arUri('D');
     const uriB = arUri('E');
     const fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uriA), 200),
-      jsonResponse(uploadSuccessBody(uriB), 200),
+      stored(uriA),
+      stored(uriB),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
     const client = makeClient(fetchMock);
@@ -455,15 +506,17 @@ describe('PoeNamespace.submitSealed', () => {
     const submission = await client.poe.submitSealed({ prepared });
 
     expect(fetchMock).toHaveBeenCalledTimes(4);
-    // Each upload carries its item's ciphertext under its deterministic key.
+    // Each upload carries its item's ciphertext.
     for (let index = 0; index < 2; index++) {
       expect(requestUrl(fetchMock, 1 + index)).toBe('https://cardanowall.com/api/v1/poe/uploads');
-      expect(requestHeader(fetchMock, 1 + index, 'idempotency-key')).toBe(
-        prepared.uploadIdempotencyKey(index),
-      );
       expect(await uploadedFileBytes(fetchMock, 1 + index)).toEqual(
         prepared.items[index]!.ciphertext(),
       );
+    }
+    // No request carries an idempotency key: the caller supplied none, and
+    // the helper never makes one up.
+    for (let index = 0; index < 4; index++) {
+      expect(requestHeader(fetchMock, index, 'idempotency-key')).toBeNull();
     }
     // The publish consumed the internal quote and posted the archived bytes.
     const sent = requestJson(fetchMock, 3);
@@ -485,31 +538,6 @@ describe('PoeNamespace.submitSealed', () => {
     expect(submission.uploads[1]!.uri).toBe(uriB);
   });
 
-  it('rides the caller idempotency key on the publish only, never on an upload', async () => {
-    const prepared = deterministicPrepared(['first plaintext', 'second plaintext'], 1);
-    const uriA = arUri('D');
-    const uriB = arUri('E');
-    const callerKey = 'caller-supplied-key-abc123';
-    const fetchMock = queuedFetch([
-      jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uriA), 200),
-      jsonResponse(uploadSuccessBody(uriB), 200),
-      jsonResponse(PUBLISH_BODY, 202),
-    ]);
-    const client = makeClient(fetchMock);
-    await client.poe.submitSealed({ prepared, idempotencyKey: callerKey });
-
-    // Each upload rides its deterministic seal1- key, never the caller's; a
-    // crash-retry dedups on content, not on the caller's publish token.
-    for (let index = 0; index < 2; index++) {
-      const key = requestHeader(fetchMock, 1 + index, 'idempotency-key');
-      expect(key).toBe(prepared.uploadIdempotencyKey(index));
-      expect(key).not.toBe(callerKey);
-    }
-    // The publish carries exactly the caller's key.
-    expect(requestHeader(fetchMock, 3, 'idempotency-key')).toBe(callerKey);
-  });
-
   it('skips items covered by validated receipts', async () => {
     const prepared = deterministicPrepared(['first plaintext', 'second plaintext'], 1);
     const uriA = arUri('D');
@@ -517,7 +545,7 @@ describe('PoeNamespace.submitSealed', () => {
     const receipt = receiptFor(prepared, 0, uriA);
     const fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uriB), 200),
+      stored(uriB),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
     const client = makeClient(fetchMock);
@@ -543,19 +571,17 @@ describe('PoeNamespace.submitSealed', () => {
     const receipt = receiptFor(prepared, 1, uriOne);
     const fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uriZero), 200),
-      jsonResponse(uploadSuccessBody(uriTwo), 200),
+      stored(uriZero),
+      stored(uriTwo),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
     const client = makeClient(fetchMock);
     const submission = await client.poe.submitSealed({ prepared, uploaded: [receipt] });
 
-    // Only items 0 and 2 upload, each under its own deterministic key.
+    // Only items 0 and 2 upload.
     expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(await uploadedFileBytes(fetchMock, 1)).toEqual(prepared.items[0]!.ciphertext());
-    expect(requestHeader(fetchMock, 1, 'idempotency-key')).toBe(prepared.uploadIdempotencyKey(0));
     expect(await uploadedFileBytes(fetchMock, 2)).toEqual(prepared.items[2]!.ciphertext());
-    expect(requestHeader(fetchMock, 2, 'idempotency-key')).toBe(prepared.uploadIdempotencyKey(2));
     // The resumed receipt occupies the MIDDLE slot of the URI + receipt lists.
     expect(submission.uris).toEqual([uriZero, uriOne, uriTwo]);
     expect(submission.uploads[1]!.itemId).toBe(receipt.itemId);
@@ -595,6 +621,8 @@ describe('PoeNamespace.submitSealed', () => {
       expect(err).toBeInstanceOf(SubmitSealedError);
       expect((err as SubmitSealedError).uploads).toHaveLength(0);
       expect((err as SubmitSealedError).cause).toBeInstanceOf(InvalidUploadReceiptError);
+      // The prepared seal comes back even though nothing was done with it.
+      expect((err as SubmitSealedError).prepared).toBe(prepared);
       // The rejection is pre-network: no quote was spent.
       expect(fetchMock).not.toHaveBeenCalled();
     }
@@ -637,6 +665,27 @@ describe('PoeNamespace.submitSealed', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('refuses a caller quote whose amount is not a price before any request', async () => {
+    const prepared = deterministicPrepared(['priced'], 1);
+    for (const amount of ['', '4.2', '-1', '42 ', '0x2a']) {
+      for (const cap of [undefined, 1_000_000n]) {
+        const fetchMock = queuedFetch([]);
+        const client = makeClient(fetchMock);
+        const err = await client.poe
+          .submitSealed({
+            prepared,
+            quote: freshQuoteBody(amount),
+            ...(cap !== undefined ? { maxUsdMicros: cap } : {}),
+          })
+          .catch((e: unknown) => e);
+        const cause = (err as SubmitSealedError).cause;
+        expect(cause).toBeInstanceOf(PublishError);
+        expect((cause as PublishError).code).toBe('INVALID_QUOTE_AMOUNT');
+        expect(fetchMock).not.toHaveBeenCalled();
+      }
+    }
+  });
+
   it('caps against a fresh caller preview quote with no network traffic', async () => {
     const prepared = deterministicPrepared(['capped preview'], 1);
     // A fresh preview is consumed as the price lock without a quote request, so
@@ -657,34 +706,107 @@ describe('PoeNamespace.submitSealed', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it('consumes a fresh caller quote and silently replaces a stale one', async () => {
+  it('consumes a fresh caller quote as the price lock', async () => {
     const prepared = deterministicPrepared(['quoted'], 1);
     const uri = arUri('F');
 
-    // A fresh preview is consumed as the price lock: no quote request goes
-    // out, and the publish carries the preview's id.
+    // No quote request goes out, and the publish carries the preview's id.
     const fresh = quoteBody('preview-fresh', '42', FRESH_EXPIRY);
-    let fetchMock = queuedFetch([
-      jsonResponse(uploadSuccessBody(uri), 200),
-      jsonResponse(PUBLISH_BODY, 202),
-    ]);
-    let client = makeClient(fetchMock);
-    const submission = await client.poe.submitSealed({ prepared, quote: fresh });
+    const fetchMock = queuedFetch([stored(uri), jsonResponse(PUBLISH_BODY, 202)]);
+    const submission = await makeClient(fetchMock).poe.submitSealed({ prepared, quote: fresh });
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(requestJson(fetchMock, 1)['quote_id']).toBe('preview-fresh');
     expect(submission.quote.quote_id).toBe('preview-fresh');
+  });
 
-    // A stale preview is silently replaced by a fresh internal quote.
+  it('replaces an expired caller quote when the new price is no higher', async () => {
+    const prepared = deterministicPrepared(['quoted'], 1);
+    const uri = arUri('F');
     const stale = quoteBody('preview-stale', '42', STALE_EXPIRY);
-    fetchMock = queuedFetch([
-      jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uri), 200),
+
+    for (const newPrice of ['42', '40']) {
+      const fetchMock = queuedFetch([
+        jsonResponse(freshQuoteBody(newPrice), 200),
+        stored(uri),
+        jsonResponse(PUBLISH_BODY, 202),
+      ]);
+      const submission = await makeClient(fetchMock).poe.submitSealed({ prepared, quote: stale });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(requestJson(fetchMock, 2)['quote_id']).toBe(QUOTE_ID);
+      expect(submission.quote.amount).toBe(newPrice);
+    }
+  });
+
+  it('stops when the caller quote expired and the new one is dearer: nothing is uploaded or published', async () => {
+    const prepared = deterministicPrepared(['quoted'], 1);
+    // The caller was shown 42. The preview has expired, and the price is now 43.
+    const stale = quoteBody('preview-stale', '42', STALE_EXPIRY);
+    const fetchMock = queuedFetch([jsonResponse(freshQuoteBody('43'), 200)]);
+
+    const err = await makeClient(fetchMock)
+      .poe.submitSealed({ prepared, quote: stale })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(SubmitSealedError);
+    const cause = (err as SubmitSealedError).cause;
+    expect(cause).toBeInstanceOf(MaxUsdExceededError);
+    expect((cause as MaxUsdExceededError).quotedUsdMicros).toBe('43');
+    expect((cause as MaxUsdExceededError).maxUsdMicros).toBe(42n);
+    // The new quote was the only request: no upload, no publish.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(requestUrl(fetchMock, 0)).toBe('https://cardanowall.com/api/v1/poe/quote');
+    expect((err as SubmitSealedError).uploads).toHaveLength(0);
+  });
+
+  it('lets an explicit maxUsdMicros decide instead of the caller quote', async () => {
+    const prepared = deterministicPrepared(['quoted'], 1);
+    const uri = arUri('F');
+    const stale = quoteBody('preview-stale', '42', STALE_EXPIRY);
+    const fetchMock = queuedFetch([
+      jsonResponse(freshQuoteBody('50'), 200),
+      stored(uri),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
-    client = makeClient(fetchMock);
-    await client.poe.submitSealed({ prepared, quote: stale });
+
+    // The caller said up to 100, so 50 is fine although the preview showed 42.
+    const submission = await makeClient(fetchMock).poe.submitSealed({
+      prepared,
+      quote: stale,
+      maxUsdMicros: 100n,
+    });
+
+    expect(submission.quote.amount).toBe('50');
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(requestJson(fetchMock, 2)['quote_id']).toBe(QUOTE_ID);
+  });
+
+  it('holds the caller quote as the cap when an upload outlives it', async () => {
+    const prepared = deterministicPrepared(['slow upload'], 1);
+    const uri = arUri('G');
+    // Fresh when the submit starts, expired by the time the upload is done: a
+    // quote counts as fresh until 30 seconds before its expiry.
+    const expiresAt = new Date(Date.now() + 30_000 + 150).toISOString();
+    const preview = quoteBody('preview-soon', '42', expiresAt);
+    const fetchMock = queuedFetch([
+      async (init) => {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        return stored(uri)(init);
+      },
+      jsonResponse(quoteBody('lock-2', '60', FRESH_EXPIRY), 200),
+    ]);
+
+    const err = await makeClient(fetchMock)
+      .poe.submitSealed({ prepared, quote: preview })
+      .catch((e: unknown) => e);
+
+    expect(err).toBeInstanceOf(SubmitSealedError);
+    const cause = (err as SubmitSealedError).cause;
+    expect(cause).toBeInstanceOf(MaxUsdExceededError);
+    expect((cause as MaxUsdExceededError).maxUsdMicros).toBe(42n);
+    // Upload, then the refreshed quote; the publish never went out, and the
+    // paid upload is handed back.
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(requestUrl(fetchMock, 1)).toBe('https://cardanowall.com/api/v1/poe/quote');
+    expect((err as SubmitSealedError).uploads.map((receipt) => receipt.uri)).toEqual([uri]);
   });
 
   it('re-quotes after the uploads when the price lock expired, re-enforcing the cap', async () => {
@@ -694,7 +816,7 @@ describe('PoeNamespace.submitSealed', () => {
     // helper re-quotes and publishes against the SECOND lock.
     let fetchMock = queuedFetch([
       jsonResponse(quoteBody('lock-1', '42', STALE_EXPIRY), 200),
-      jsonResponse(uploadSuccessBody(uri), 200),
+      stored(uri),
       jsonResponse(quoteBody('lock-2', '42', FRESH_EXPIRY), 200),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
@@ -708,7 +830,7 @@ describe('PoeNamespace.submitSealed', () => {
     // completed receipts so the paid upload is not lost.
     fetchMock = queuedFetch([
       jsonResponse(quoteBody('lock-1', '42', STALE_EXPIRY), 200),
-      jsonResponse(uploadSuccessBody(uri), 200),
+      stored(uri),
       jsonResponse(quoteBody('lock-2', '9000000', FRESH_EXPIRY), 200),
     ]);
     client = makeClient(fetchMock);
@@ -738,7 +860,7 @@ describe('PoeNamespace.submitSealed', () => {
     };
     let fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uriA), 200),
+      stored(uriA),
       jsonResponse(failedUpload, 200),
     ]);
     let client = makeClient(fetchMock);
@@ -755,7 +877,7 @@ describe('PoeNamespace.submitSealed', () => {
     const uriB = arUri('E');
     fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uriB), 200),
+      stored(uriB),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
     client = makeClient(fetchMock);
@@ -770,7 +892,7 @@ describe('PoeNamespace.submitSealed', () => {
     const uri = arUri('H');
     const fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uri), 200),
+      stored(uri),
       problemResponse(
         {
           code: 'insufficient-funds',
@@ -802,7 +924,7 @@ describe('publishSealed — one-shot wrapper', () => {
     const uri = arUri('C');
     const fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uri), 200),
+      stored(uri),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
     const client = makeClient(fetchMock);
@@ -850,7 +972,7 @@ describe('publishSealed — one-shot wrapper', () => {
     const uri = arUri('D');
     const fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uri), 200),
+      stored(uri),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
     const client = makeClient(fetchMock);
@@ -900,26 +1022,44 @@ describe('publishSealed — one-shot wrapper', () => {
     expect(err).toBeInstanceOf(SubmitSealedError);
     expect((err as SubmitSealedError).uploads).toHaveLength(0);
     expect((err as SubmitSealedError).cause).toBeInstanceOf(SealPrepareError);
+    // Nothing was sealed, so there is no prepared seal to hand back.
+    expect((err as SubmitSealedError).prepared).toBeUndefined();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+});
 
-  it('free-function form works without the client wrapper', async () => {
-    // The namespace method is sugar; the free function is the parity surface.
-    const uri = arUri('E');
+describe('publishPassphraseSealed — one-shot wrapper', () => {
+  it.each([
+    { name: 'unsigned', signed: false },
+    { name: 'signed', signed: true },
+  ])('asks the price of exactly the record it then publishes: $name', async ({ signed }) => {
+    const seed = new Uint8Array(32).fill(0x42);
+    const uri = arUri('F');
     const fetchMock = queuedFetch([
       jsonResponse(freshQuoteBody('42'), 200),
-      jsonResponse(uploadSuccessBody(uri), 200),
+      stored(uri),
       jsonResponse(PUBLISH_BODY, 202),
     ]);
-    const submission = await publishSealed(
-      {
-        apiKey: 'opaque-bearer-token',
-        baseUrl: 'https://cardanowall.com/api/v1',
-        fetch: fetchMock as unknown as typeof globalThis.fetch,
-      },
-      { items: [{ content: 'free' }], recipients: x25519Recipients(1), kem: 'x25519' },
-    );
-    expect(submission.uris).toEqual([uri]);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    const client = makeClient(fetchMock);
+
+    const submission = await client.poe.publishPassphraseSealed({
+      items: [{ content: 'shared secret' }],
+      passphrase: 'correct horse battery staple',
+      supersedes: 'ab'.repeat(32),
+      ...(signed
+        ? {
+            signer: {
+              signerPubkey: getPublicKeyEd25519({ seed }),
+              sign: async (message: Uint8Array) => signEd25519({ seed, message }),
+            },
+          }
+        : {}),
+    });
+
+    expect(requestJson(fetchMock, 0)['record_bytes']).toBe(submission.recordBytes.length);
+    const validated = validatePoeRecord(submission.recordBytes);
+    if (!validated.valid) throw new Error('published record does not validate');
+    expect(validated.record.items![0]!.uris).toEqual([uri]);
+    expect(validated.record.sigs?.length ?? 0).toBe(signed ? 1 : 0);
   });
 });

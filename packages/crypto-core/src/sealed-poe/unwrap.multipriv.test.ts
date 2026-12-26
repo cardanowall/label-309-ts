@@ -4,10 +4,10 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { EciesSealedPoeError } from './errors';
-import { eciesSealedPoeUnwrap, type UnwrapFailureReason } from './unwrap';
+import { EciesSealedPoeError, type SealedOpenFailureReason } from './errors';
+import { eciesSealedPoeUnwrap } from './unwrap';
 import { SEALED_POE_AEAD, type SealedEnvelope, type X25519Slot } from './wrap';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(here, '../../tests/fixtures/sealed-poe');
@@ -49,7 +49,7 @@ interface NegativeMatchedFalseMultipriv {
   hashes: Record<string, string>;
   ciphertext_hex: string;
   recipient_secret_keys_hex: string[];
-  expected_reason: UnwrapFailureReason;
+  expected_reason: SealedOpenFailureReason;
 }
 
 function hexToBytes(hex: string): Uint8Array {
@@ -168,7 +168,7 @@ describe('sealed-poe unwrap — multi-priv no-match', () => {
     });
     expect(res.matched).toBe(false);
     if (!res.matched) {
-      expect(res.reason).toBe<UnwrapFailureReason>('WRONG_RECIPIENT_KEY');
+      expect(res.reason).toBe<SealedOpenFailureReason>('WRONG_RECIPIENT_KEY');
     }
     expect(privsAttemptedOut.count).toBe(vector.expected_outer_loop_count);
     expect(slotsAttemptedOut.perPrivCounts).toEqual([
@@ -233,7 +233,7 @@ describe('sealed-poe unwrap — multi-priv MAC fail returns TAMPERED_HEADER', ()
     });
     expect(res.matched).toBe(false);
     if (!res.matched) {
-      expect(res.reason).toBe<UnwrapFailureReason>('TAMPERED_HEADER');
+      expect(res.reason).toBe<SealedOpenFailureReason>('TAMPERED_HEADER');
     }
   });
 });
@@ -303,7 +303,7 @@ describe('multi-priv constant-across-slots matrix (K=5, N=32)', () => {
       } else {
         expect(res.matched).toBe(false);
         if (!res.matched) {
-          expect(res.reason).toBe<UnwrapFailureReason>('WRONG_RECIPIENT_KEY');
+          expect(res.reason).toBe<SealedOpenFailureReason>('WRONG_RECIPIENT_KEY');
         }
       }
       expect(privsAttemptedOut.count).toBe(scenario.expectedOuter);

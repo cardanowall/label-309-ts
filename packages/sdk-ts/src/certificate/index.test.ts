@@ -1,12 +1,6 @@
-// Behavioural coverage for the Label 309 inclusion-certificate module.
-//
-// These tests exercise the round-trip (build → re-verify), tamper detection,
-// the single-leaf and absent-target edge cases, structural-misuse rejection,
-// and the COSE/RFC-9162 CBOR shape — asserting state and bytes, never copy.
-//
-// The fixed known-vector at the bottom is the parity anchor: the Python and
-// Rust certificate twins MUST reproduce the same root hex and the same COSE
-// CBOR hex byte-for-byte from the same deterministic leaves/anchor inputs.
+// Behaviour of the inclusion-certificate module: reading and recomputing a
+// file (driven by the shared reading vectors), building one, and the CBOR
+// proof whose bytes every implementation must reproduce.
 
 import fs from 'node:fs';
 import nodePath from 'node:path';
@@ -24,789 +18,440 @@ import {
   buildInclusionCertificate,
   encodeCoseInclusionProof,
   encodeIetfInclusionProof,
+  readInclusionCertificate,
   verifyInclusionCertificate,
 } from './index';
 import type {
   CertificateAnchor,
   CertificateMerkle,
-  CertificateTarget,
+  InclusionCertificateRejection,
+  InclusionCertificateItemVerdict,
   InclusionCertificateV1,
 } from './types';
 
-// Deterministic leaf: sha256 of a single byte. Reused by the parity vector.
-function leafOf(i: number): Uint8Array {
-  return sha256(new Uint8Array([i]));
+function fixture<T>(name: string): T {
+  const dir = nodePath.dirname(fileURLToPath(import.meta.url));
+  return JSON.parse(
+    fs.readFileSync(nodePath.resolve(dir, '../../tests/fixtures/certificate', name), 'utf8'),
+  ) as T;
 }
 
+// Deterministic leaf: sha256 of a single byte, as in the shared vectors.
 function makeLeaves(n: number): Uint8Array[] {
-  const leaves: Uint8Array[] = [];
-  for (let i = 0; i < n; i++) leaves.push(leafOf(i));
-  return leaves;
+  return Array.from({ length: n }, (_, i) => sha256(new Uint8Array([i])));
 }
 
-function anchorFor(network = 'mainnet'): CertificateAnchor {
+const TX_HASH = 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';
+
+function anchorFor(overrides: Partial<CertificateAnchor> = {}): CertificateAnchor {
   return {
     chain: 'cardano',
-    network,
-    txHash: 'abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789',
+    network: 'mainnet',
+    txHash: TX_HASH,
     metadataLabel: 309,
     blockTime: 1_718_539_200,
-    blockHeight: 12_345_678,
-    slot: 123_456_789,
+    ...overrides,
   };
 }
 
 function merkleFor(leaves: ReadonlyArray<Uint8Array>): CertificateMerkle {
-  return {
-    treeAlg: 'rfc9162-sha256',
-    root: merkleSha2256Root(leaves),
-    treeSize: leaves.length,
+  return { treeAlg: 'rfc9162-sha256', root: merkleSha2256Root(leaves), treeSize: leaves.length };
+}
+
+// -----------------------------------------------------------------------------
+// Shared reading vectors
+// -----------------------------------------------------------------------------
+
+type PatchStep =
+  | { readonly op: 'set'; readonly path: ReadonlyArray<string | number>; readonly value: unknown }
+  | { readonly op: 'remove'; readonly path: ReadonlyArray<string | number> };
+
+interface ReadingVector {
+  readonly name: string;
+  readonly patch?: ReadonlyArray<PatchStep>;
+  readonly certificate?: unknown;
+  readonly expected: {
+    readonly ok: boolean;
+    readonly items?: ReadonlyArray<InclusionCertificateItemVerdict>;
+    readonly rejection?: InclusionCertificateRejection;
   };
 }
 
-describe('buildInclusionCertificate + verifyInclusionCertificate round-trip', () => {
-  it('builds and re-verifies several targets to ok:true', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const targets: CertificateTarget[] = [
-      { leaf: leaves[0]!, label: 'first' },
-      { leaf: leaves[3]!, leafAlg: 'sha2-256' },
-      { leaf: leaves[7]! },
-    ];
+interface ReadingCorpus {
+  readonly base: unknown;
+  readonly vectors: ReadonlyArray<ReadingVector>;
+}
 
-    const cert = buildInclusionCertificate({ anchor: anchorFor(), merkle, leaves, targets });
+type Container = Record<string | number, unknown>;
 
-    // Every built item verified at generation time.
-    expect(cert.items).toHaveLength(3);
-    expect(cert.items.every((it) => it.verified)).toBe(true);
-    expect(cert.items.map((it) => it.index)).toEqual([0, 3, 7]);
-    // Hex is lowercase, 32-byte values.
-    expect(cert.merkle.root).toMatch(/^[0-9a-f]{64}$/);
-    expect(cert.items[0]!.leaf).toMatch(/^[0-9a-f]{64}$/);
+function patched(base: unknown, steps: ReadonlyArray<PatchStep>): unknown {
+  const copy = structuredClone(base);
+  for (const step of steps) {
+    let parent = copy as Container;
+    for (const segment of step.path.slice(0, -1)) parent = parent[segment] as Container;
+    const last = step.path.at(-1) as string | number;
+    if (step.op === 'set') parent[last] = step.value;
+    else delete parent[last];
+  }
+  return copy;
+}
 
-    // anchor camelCase → snake_case mapping with derived ISO time.
-    expect(cert.anchor.tx_hash).toBe(anchorFor().txHash);
-    expect(cert.anchor.metadata_label).toBe(309);
-    expect(cert.anchor.block_time_iso).toBe(new Date(1_718_539_200 * 1000).toISOString());
-    expect(cert.anchor.block_height).toBe(12_345_678);
+const reading = fixture<ReadingCorpus>('inclusion-certificate-reading.json');
 
-    // Independent re-verification recomputes every proof against the root.
-    const result = verifyInclusionCertificate(cert);
-    expect(result.ok).toBe(true);
-    expect(result.items.map((v) => v.verified)).toEqual([true, true, true]);
-    expect(result.items.map((v) => v.index)).toEqual([0, 3, 7]);
-    expect(result.anchorClaim.txHash).toBe(anchorFor().txHash);
-    expect(result.anchorClaim.blockTime).toBe(1_718_539_200);
-  });
+function inputOf(vector: ReadingVector): unknown {
+  return 'certificate' in vector ? vector.certificate : patched(reading.base, vector.patch ?? []);
+}
 
-  it('omits optional anchor fields that are undefined (no nulls emitted)', () => {
-    const leaves = makeLeaves(4);
-    const merkle = merkleFor(leaves);
-    const anchor: CertificateAnchor = {
+describe('shared reading vectors', () => {
+  it.each(reading.vectors.map((vector, i) => [`${i} ${vector.name}`, vector] as const))(
+    '%s',
+    (_name, vector) => {
+      const result = verifyInclusionCertificate(inputOf(vector));
+      expect({ ok: result.ok, items: result.items, rejection: result.rejection }).toEqual({
+        ok: vector.expected.ok,
+        items: vector.expected.items ?? [],
+        rejection: vector.expected.rejection,
+      });
+      // The anchor is echoed exactly when the file could be read.
+      expect(result.anchorClaim === null).toBe(vector.expected.rejection !== undefined);
+    },
+  );
+
+  it('echoes the anchor of a readable file, field for field', () => {
+    expect(verifyInclusionCertificate(reading.base).anchorClaim).toEqual({
       chain: 'cardano',
-      network: 'preprod',
-      txHash: 'ff'.repeat(32),
+      network: 'mainnet',
+      txHash: TX_HASH,
       metadataLabel: 309,
-      blockTime: 1_700_000_000,
-    };
-    const cert = buildInclusionCertificate({
-      anchor,
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[1]! }],
+      blockTime: 1_718_539_200,
+      blockHeight: 10_452_000,
+      slot: 126_972_909,
+      confirmationsAtGeneration: 40,
+      explorerUrls: ['https://explorer.example/tx/1'],
     });
-    expect('block_height' in cert.anchor).toBe(false);
-    expect('slot' in cert.anchor).toBe(false);
-    expect('confirmations_at_generation' in cert.anchor).toBe(false);
-    expect('explorer_urls' in cert.anchor).toBe(false);
-    // No null leaked into the serialised form.
-    expect(JSON.stringify(cert.anchor)).not.toContain('null');
-  });
-
-  it('emits an issuer-independent verification block with the advertised tools', () => {
-    const leaves = makeLeaves(4);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[1]!, leafAlg: 'sha2-256' }],
-    });
-
-    const v = cert.verification;
-    // Independently verifiable: the proof recomputes from public data, so the
-    // issuer is never a trusted party.
-    expect(v.requires_issuer_trust).toBe(false);
-    // The exact independent-tool list every conforming producer must emit.
-    expect(v.independent_tools).toEqual([
-      'cardanowall certificate verify <file>',
-      'cardanowall merkle verify (per item)',
-      'any RFC 9162 / COSE verifiable-data-structure verifier',
-    ]);
-    // Time is asserted by the chain via public explorers, never by the issuer.
-    expect(v.time_asserted_by).toBe('Cardano blockchain (block time), via public explorers');
-    // The method names the RFC 9162 recompute-and-compare procedure.
-    expect(v.method).toContain('RFC 9162');
-    expect(v.method).toContain('recompute the Merkle root');
   });
 });
 
-describe('tamper detection', () => {
-  it('flips an item to false when a sibling is corrupted', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[2]! }],
-    });
+// -----------------------------------------------------------------------------
+// The reader, beyond what the vectors can express
+// -----------------------------------------------------------------------------
 
-    const sibling = hexToBytes(cert.items[0]!.proof[0]!);
-    sibling[0] = (sibling[0]! ^ 0xff) & 0xff;
-    const tampered: InclusionCertificateV1 = {
-      ...cert,
-      items: [
-        { ...cert.items[0]!, proof: [bytesToHex(sibling), ...cert.items[0]!.proof.slice(1)] },
+describe('readInclusionCertificate', () => {
+  const rejectionOf = (steps: ReadonlyArray<PatchStep>): unknown => {
+    const outcome = readInclusionCertificate(patched(reading.base, steps));
+    return outcome.ok ? null : outcome.rejection;
+  };
+
+  it('hands back only the known members, with null and unknown ones left out', () => {
+    const clean = readInclusionCertificate(reading.base);
+    const noisy = readInclusionCertificate(
+      patched(reading.base, [
+        { op: 'set', path: ['x'], value: 1 },
+        { op: 'set', path: ['anchor', 'x'], value: {} },
+        { op: 'set', path: ['items', 1, 'label'], value: null },
+        { op: 'set', path: ['merkle', 'leaves_list_url'], value: null },
+      ]),
+    );
+    expect(clean).toEqual({ ok: true, certificate: reading.base });
+    expect(noisy).toEqual(clean);
+    expect(noisy.ok && 'label' in noisy.certificate.items[1]!).toBe(false);
+  });
+
+  it('finds the first defect in the order the fields are written', () => {
+    // Inside the anchor: the rendering comes before the slot.
+    expect(
+      rejectionOf([
+        { op: 'set', path: ['anchor', 'slot'], value: '1' },
+        { op: 'set', path: ['anchor', 'block_time_iso'], value: '2024-06-16T12:00:01.000Z' },
+      ]),
+    ).toEqual({ reason: 'INVALID_FIELD', path: ['anchor', 'block_time_iso'] });
+    // The first item is read whole before the second one.
+    expect(
+      rejectionOf([
+        { op: 'remove', path: ['items', 1, 'leaf'] },
+        { op: 'set', path: ['items', 0, 'error'], value: 1 },
+      ]),
+    ).toEqual({ reason: 'INVALID_FIELD', path: ['items', 0, 'error'] });
+    // `generated_at` sits between `format` and `anchor`.
+    expect(
+      rejectionOf([
+        { op: 'remove', path: ['anchor'] },
+        { op: 'set', path: ['generated_at'], value: 1 },
+      ]),
+    ).toEqual({ reason: 'INVALID_FIELD', path: ['generated_at'] });
+  });
+
+  it.each([
+    ['a number that is not finite', ['merkle', 'tree_size'], Number.POSITIVE_INFINITY],
+    ['a number that is not a number', ['anchor', 'block_time'], Number.NaN],
+    ['an index past what a JSON number carries exactly', ['items', 0, 'index'], 2 ** 53],
+    ['a fractional metadata label', ['anchor', 'metadata_label'], 309.5],
+    ['a negative slot', ['anchor', 'slot'], -1],
+    ['a null list element', ['items', 0, 'proof'], [null]],
+  ])('rejects %s as an invalid field', (_name, path, value) => {
+    const rejection = rejectionOf([{ op: 'set', path, value }]) as InclusionCertificateRejection;
+    expect(rejection.reason).toBe('INVALID_FIELD');
+    expect(rejection.path.slice(0, path.length)).toEqual(path);
+  });
+
+  it('reads own members only, and answers values that JSON cannot carry', () => {
+    const inherited = Object.create(reading.base as object) as unknown;
+    expect(readInclusionCertificate(inherited)).toEqual({
+      ok: false,
+      rejection: { reason: 'MISSING_FIELD', path: ['format'] },
+    });
+    for (const value of [undefined, () => 1, Symbol('x'), 1n]) {
+      expect(readInclusionCertificate(value)).toEqual({
+        ok: false,
+        rejection: { reason: 'NOT_AN_OBJECT', path: [] },
+      });
+    }
+  });
+
+  it('reads the index -0 as the integer 0', () => {
+    const result = verifyInclusionCertificate(
+      patched(reading.base, [{ op: 'set', path: ['items', 1, 'index'], value: -0 }]),
+    );
+    expect(Object.is(result.items[1]!.index, 0)).toBe(true);
+    expect(result.ok).toBe(true);
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Building
+// -----------------------------------------------------------------------------
+
+describe('buildInclusionCertificate', () => {
+  const leaves = makeLeaves(8);
+  const merkle = merkleFor(leaves);
+
+  it('emits a file its own reader accepts unchanged and that verifies', () => {
+    const cert = buildInclusionCertificate({
+      anchor: anchorFor({ blockHeight: 12_345_678, slot: 123_456_789, explorerUrls: ['x'] }),
+      merkle: { ...merkle, leavesListUri: 'ar://x' },
+      leaves,
+      targets: [
+        { leaf: leaves[0]!, label: 'first' },
+        { leaf: leaves[3]!, leafAlg: 'sha2-256' },
+        { leaf: leaves[7]! },
       ],
-    };
-
-    const result = verifyInclusionCertificate(tampered);
-    expect(result.items[0]!.verified).toBe(false);
-    expect(result.ok).toBe(false);
-  });
-
-  it('flips an item to false when the leaf is corrupted', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[5]! }],
+      generatedAt: '2026-06-16T12:00:00.000Z',
     });
 
-    const badLeaf = hexToBytes(cert.items[0]!.leaf);
-    badLeaf[31] = (badLeaf[31]! ^ 0x01) & 0xff;
-    const tampered: InclusionCertificateV1 = {
-      ...cert,
-      items: [{ ...cert.items[0]!, leaf: bytesToHex(badLeaf) }],
-    };
-    const result = verifyInclusionCertificate(tampered);
-    expect(result.items[0]!.verified).toBe(false);
-    expect(result.ok).toBe(false);
+    const viaJson: unknown = JSON.parse(JSON.stringify(cert));
+    expect(readInclusionCertificate(viaJson)).toEqual({ ok: true, certificate: cert });
+    expect(cert.anchor.block_time_iso).toBe('2024-06-16T12:00:00.000Z');
+    expect(Object.keys(cert.items[0]!)).toEqual(['leaf', 'index', 'proof', 'verified', 'label']);
+    expect(Object.keys(cert.items[1]!)).toEqual(['leaf', 'leaf_alg', 'index', 'proof', 'verified']);
+
+    const result = verifyInclusionCertificate(viaJson);
+    expect(result.ok).toBe(true);
+    expect(result.items).toEqual(
+      [0, 3, 7].map((index) => ({ index, leaf: bytesToHex(leaves[index]!), verified: true })),
+    );
   });
 
-  it('flips every item to false when the root is corrupted', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[0]! }, { leaf: leaves[1]! }],
-    });
-
-    const badRoot = hexToBytes(cert.merkle.root);
-    badRoot[0] = (badRoot[0]! ^ 0xff) & 0xff;
-    const tampered: InclusionCertificateV1 = {
-      ...cert,
-      merkle: { ...cert.merkle, root: bytesToHex(badRoot) },
-    };
-    const result = verifyInclusionCertificate(tampered);
-    expect(result.items.every((v) => v.verified === false)).toBe(true);
-    expect(result.ok).toBe(false);
-  });
-});
-
-describe('edge cases', () => {
-  it('proves a single-leaf tree with an empty proof', () => {
-    const leaves = makeLeaves(1);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[0]! }],
-    });
-    expect(cert.items[0]!.proof).toEqual([]);
-    expect(cert.items[0]!.verified).toBe(true);
-    expect(verifyInclusionCertificate(cert).ok).toBe(true);
-  });
-
-  it('emits a non-throwing miss for a target absent from the leaf set', () => {
-    const leaves = makeLeaves(4);
-    const merkle = merkleFor(leaves);
-    const stranger = sha256(new Uint8Array([0xaa, 0xbb])); // not any leafOf(i)
-
+  it('records a target that is not in the tree, and the verifier says so', () => {
+    const stranger = sha256(new Uint8Array([0xaa, 0xbb]));
     const cert = buildInclusionCertificate({
       anchor: anchorFor(),
       merkle,
       leaves,
       targets: [{ leaf: leaves[1]! }, { leaf: stranger, label: 'missing.pdf' }],
     });
+    expect(cert.items[1]).toMatchObject({ verified: false, proof: [], label: 'missing.pdf' });
+    expect(typeof cert.items[1]!.error).toBe('string');
 
-    expect(cert.items).toHaveLength(2);
-    expect(cert.items[0]!.verified).toBe(true);
-
-    const miss = cert.items[1]!;
-    expect(miss.verified).toBe(false);
-    expect(typeof miss.error).toBe('string');
-    expect(miss.error!.length).toBeGreaterThan(0);
-    expect(miss.label).toBe('missing.pdf');
-
-    // The miss makes the whole certificate not-ok on re-verify, and the error
-    // survives into the verdict.
     const result = verifyInclusionCertificate(cert);
     expect(result.ok).toBe(false);
-    expect(result.items[1]!.verified).toBe(false);
-    expect(result.items[1]!.error).toBe(miss.error);
+    expect(result.items).toEqual([
+      { index: 1, leaf: bytesToHex(leaves[1]!), verified: true },
+      { index: -1, leaf: bytesToHex(stranger), verified: false, reason: 'NOT_IN_TREE' },
+    ]);
+  });
+
+  it('certifies the leaf the target points at when equal leaves stand in the list', () => {
+    const twin = leaves[2]!;
+    const withTwins = [twin, leaves[0]!, twin, twin];
+    const certified = (index?: number) =>
+      buildInclusionCertificate({
+        anchor: anchorFor(),
+        merkle: merkleFor(withTwins),
+        leaves: withTwins,
+        targets: [{ leaf: twin, ...(index !== undefined ? { index } : {}) }],
+      });
+
+    // Without an index it is the first of them, as it always was.
+    expect(certified().items[0]!.index).toBe(0);
+    for (const index of [0, 2, 3]) {
+      const cert = certified(index);
+      expect(cert.items[0]!.index).toBe(index);
+      expect(verifyInclusionCertificate(cert).ok).toBe(true);
+    }
+    // Another leaf stands there, or none.
+    for (const index of [1, 4, -1, 0.5]) {
+      expect(certified(index).items[0]).toMatchObject({ index: -1, proof: [], verified: false });
+    }
+  });
+
+  it('proves the only leaf of a one-leaf tree with an empty proof', () => {
+    const one = makeLeaves(1);
+    const cert = buildInclusionCertificate({
+      anchor: anchorFor(),
+      merkle: merkleFor(one),
+      leaves: one,
+      targets: [{ leaf: one[0]! }],
+    });
+    expect(cert.items[0]!.proof).toEqual([]);
+    expect(verifyInclusionCertificate(cert).ok).toBe(true);
+  });
+
+  it.each([
+    ['an empty target list', { targets: [] }],
+    ['a root that is not 32 bytes', { merkle: { ...merkle, root: new Uint8Array(31) } }],
+    ['a tree size other than the leaf count', { merkle: { ...merkle, treeSize: 9 } }],
+    ['another tree algorithm', { merkle: { ...merkle, treeAlg: 'blake2b-merkle' } }],
+    ['a negative slot', { anchor: anchorFor({ slot: -1 }) }],
+    ['a fraction of a block height', { anchor: anchorFor({ blockHeight: 1.5 }) }],
+    [
+      'a number of confirmations above 2^53 - 1',
+      { anchor: anchorFor({ confirmationsAtGeneration: 2 ** 53 }) },
+    ],
+    ['a root of other leaves', { merkle: { ...merkle, root: merkleSha2256Root(makeLeaves(4)) } }],
+    ['an upper-case transaction hash', { anchor: anchorFor({ txHash: TX_HASH.toUpperCase() }) }],
+    ['a short transaction hash', { anchor: anchorFor({ txHash: 'ab' }) }],
+    ['a negative block time', { anchor: anchorFor({ blockTime: -1 }) }],
+    ['a block time in the year 10000', { anchor: anchorFor({ blockTime: 253_402_300_800 }) }],
+    ['a fractional block time', { anchor: anchorFor({ blockTime: 1.5 }) }],
+  ])('refuses %s', (_name, overrides) => {
+    expect(() =>
+      buildInclusionCertificate({
+        anchor: anchorFor(),
+        merkle,
+        leaves,
+        targets: [{ leaf: leaves[0]! }],
+        ...overrides,
+      }),
+    ).toThrow();
   });
 });
 
-describe('structural misuse throws at build time', () => {
-  const leaves = makeLeaves(4);
+// -----------------------------------------------------------------------------
+// The CBOR proof
+// -----------------------------------------------------------------------------
 
-  it('throws on a root that is not 32 bytes', () => {
-    expect(() =>
-      buildInclusionCertificate({
-        anchor: anchorFor(),
-        merkle: { treeAlg: 'rfc9162-sha256', root: new Uint8Array(31), treeSize: 4 },
-        leaves,
-        targets: [{ leaf: leaves[0]! }],
-      }),
-    ).toThrow();
-  });
-
-  it('throws when treeSize does not equal leaves.length', () => {
-    expect(() =>
-      buildInclusionCertificate({
-        anchor: anchorFor(),
-        merkle: { treeAlg: 'rfc9162-sha256', root: merkleSha2256Root(leaves), treeSize: 5 },
-        leaves,
-        targets: [{ leaf: leaves[0]! }],
-      }),
-    ).toThrow();
-  });
-
-  it('throws on an unsupported tree algorithm', () => {
-    expect(() =>
-      buildInclusionCertificate({
-        anchor: anchorFor(),
-        merkle: { treeAlg: 'blake2b-merkle', root: merkleSha2256Root(leaves), treeSize: 4 },
-        leaves,
-        targets: [{ leaf: leaves[0]! }],
-      }),
-    ).toThrow();
-  });
-
-  it('throws when the declared root does not match the root of the leaves', () => {
-    // A correctly-sized, correctly-typed root that simply is not this tree's
-    // root — building proofs against it would emit an all-failing certificate.
-    const wrongRoot = merkleSha2256Root(makeLeaves(4).reverse());
-    expect(() =>
-      buildInclusionCertificate({
-        anchor: anchorFor(),
-        merkle: { treeAlg: 'rfc9162-sha256', root: wrongRoot, treeSize: 4 },
-        leaves,
-        targets: [{ leaf: leaves[0]! }],
-      }),
-    ).toThrow();
-  });
-});
-
-describe('verifyInclusionCertificate rejects unsupported certificates without throwing', () => {
-  const leaves = makeLeaves(4);
+describe('encodeCoseInclusionProof / encodeIetfInclusionProof', () => {
+  const leaves = makeLeaves(8);
   const merkle = merkleFor(leaves);
-  const base = buildInclusionCertificate({
-    anchor: anchorFor(),
+  const anchor = anchorFor();
+  const cert = buildInclusionCertificate({
+    anchor,
     merkle,
     leaves,
-    targets: [{ leaf: leaves[0]! }],
+    targets: [{ leaf: leaves[6]!, leafAlg: 'sha2-256' }, { leaf: sha256(new Uint8Array([9, 9])) }],
   });
+  const proven = cert.items[0]!;
+  const miss = cert.items[1]!;
 
-  it('rejects an unknown format with ok:false + error, anchor still echoed', () => {
-    const result = verifyInclusionCertificate({
-      ...base,
-      format: 'something-else' as InclusionCertificateV1['format'],
-    });
-    expect(result.ok).toBe(false);
-    expect(typeof result.error).toBe('string');
-    expect(result.items).toEqual([]);
-    expect(result.anchorClaim.txHash).toBe(anchorFor().txHash);
-  });
+  it('encodes a decodable IETF inclusion proof inside the anchored map', () => {
+    const bstr = encodeIetfInclusionProof(proven, merkle);
+    const arrayBytes = decodeCanonicalCbor(bstr) as Uint8Array;
+    const inner = decodeCanonicalCbor(arrayBytes) as CanonicalCborValue[];
+    expect(inner[0]).toBe(8);
+    expect(inner[1]).toBe(6);
+    expect((inner[2] as Uint8Array[]).map(bytesToHex)).toEqual(proven.proof);
 
-  it('rejects an unsupported tree_alg with ok:false + error', () => {
-    const result = verifyInclusionCertificate({
-      ...base,
-      merkle: { ...base.merkle, tree_alg: 'rfc9162-blake2b' },
-    });
-    expect(result.ok).toBe(false);
-    expect(typeof result.error).toBe('string');
-  });
-
-  it('rejects a forged oversized tree_size with ok:false and never throws', () => {
-    // 2^32 is past the 32-bit fold boundary the primitive can verify exactly.
-    const forged: InclusionCertificateV1 = {
-      ...base,
-      merkle: { ...base.merkle, tree_size: 0x1_0000_0000 },
-    };
-    let result: ReturnType<typeof verifyInclusionCertificate> | undefined;
-    expect(() => {
-      result = verifyInclusionCertificate(forged);
-    }).not.toThrow();
-    expect(result!.ok).toBe(false);
-    expect(typeof result!.error).toBe('string');
-  });
-
-  it('rejects an item whose index is out of range without throwing', () => {
-    // base.items[0] is a proven item (no error field); only the index is forged.
-    const forged: InclusionCertificateV1 = {
-      ...base,
-      items: [{ ...base.items[0]!, index: 999 }],
-    };
-    const result = verifyInclusionCertificate(forged);
-    expect(result.ok).toBe(false);
-    expect(result.items[0]!.verified).toBe(false);
-    expect(typeof result.items[0]!.error).toBe('string');
-  });
-
-  it('rejects an anchor that is not Cardano metadata label 309, echoing the claim', () => {
-    const wrongChain = verifyInclusionCertificate({
-      ...base,
-      anchor: { ...base.anchor, chain: 'bitcoin' as InclusionCertificateV1['anchor']['chain'] },
-    });
-    expect(wrongChain.ok).toBe(false);
-    expect(typeof wrongChain.error).toBe('string');
-    // The claim is echoed verbatim, not fabricated as 'cardano'.
-    expect(wrongChain.anchorClaim.chain).toBe('bitcoin');
-
-    const wrongLabel = verifyInclusionCertificate({
-      ...base,
-      anchor: {
-        ...base.anchor,
-        metadata_label: 721 as InclusionCertificateV1['anchor']['metadata_label'],
-      },
-    });
-    expect(wrongLabel.ok).toBe(false);
-    expect(typeof wrongLabel.error).toBe('string');
-    expect(wrongLabel.anchorClaim.metadataLabel).toBe(721);
-  });
-});
-
-describe('encodeCoseInclusionProof / encodeIetfInclusionProof CBOR shape', () => {
-  it('encodes a decodable IETF inclusion-proof and full COSE map', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const anchor = anchorFor();
-    const cert = buildInclusionCertificate({
-      anchor,
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[6]!, leafAlg: 'sha2-256' }],
-    });
-    const item = cert.items[0]!;
-
-    // The bare IETF inclusion-proof is a `bstr .cbor [...]`: decode it once as a
-    // byte string, then decode those bytes as [tree_size, leaf_index, siblings].
-    const bstrBytes = encodeIetfInclusionProof(item, merkle);
-    const innerArrayBytes = decodeCanonicalCbor(bstrBytes) as Uint8Array;
-    expect(innerArrayBytes).toBeInstanceOf(Uint8Array);
-    const inner = decodeCanonicalCbor(innerArrayBytes) as CanonicalCborValue[];
-    expect(Array.isArray(inner)).toBe(true);
-    expect(inner[0]).toBe(merkle.treeSize);
-    expect(inner[1]).toBe(item.index);
-    const siblings = inner[2] as Uint8Array[];
-    expect(siblings.map((s) => bytesToHex(s))).toEqual(item.proof);
-
-    // Full COSE map.
-    const coseBytes = encodeCoseInclusionProof(item, merkle, anchor);
+    const coseBytes = encodeCoseInclusionProof(proven, merkle, anchor);
     const cose = decodeCanonicalCbor(coseBytes) as Record<string, CanonicalCborValue>;
     expect(cose['vds']).toBe(1);
     expect(bytesToHex(cose['root'] as Uint8Array)).toBe(cert.merkle.root);
-    expect(bytesToHex(cose['leaf'] as Uint8Array)).toBe(item.leaf);
+    expect(bytesToHex(cose['leaf'] as Uint8Array)).toBe(proven.leaf);
     expect(cose['leaf_alg']).toBe('sha2-256');
-
+    expect(bytesToHex(cose['inclusion_proof'] as Uint8Array)).toBe(bytesToHex(arrayBytes));
+    expect(bytesToHex(coseBytes)).toContain(bytesToHex(bstr));
     const a = cose['anchor'] as Record<string, CanonicalCborValue>;
-    expect(a['chain']).toBe('cardano');
-    expect(a['network']).toBe('mainnet');
-    expect(a['metadata_label']).toBe(309);
-    expect(bytesToHex(a['tx_hash'] as Uint8Array)).toBe(anchor.txHash);
-
-    // The map's inclusion_proof field is encoded on the wire as the same bstr
-    // the bare IETF helper returns: decoding the map field yields the array
-    // bytes, and decoding the bare helper's bstr yields the identical bytes.
-    expect(bytesToHex(cose['inclusion_proof'] as Uint8Array)).toBe(bytesToHex(innerArrayBytes));
-    // And the on-wire bstr (header + contents) appears verbatim inside the COSE
-    // map bytes — byte-identical to the standalone IETF helper output.
-    expect(bytesToHex(coseBytes)).toContain(bytesToHex(bstrBytes));
-  });
-
-  it('refuses to encode a non-inclusion item (miss / unverified / bad index)', () => {
-    const leaves = makeLeaves(4);
-    const merkle = merkleFor(leaves);
-    const stranger = sha256(new Uint8Array([0x99, 0x88]));
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[0]! }, { leaf: stranger }],
+    expect({ ...a, tx_hash: bytesToHex(a['tx_hash'] as Uint8Array) }).toEqual({
+      chain: 'cardano',
+      network: 'mainnet',
+      tx_hash: TX_HASH,
+      metadata_label: 309,
     });
-    const proven = cert.items[0]!;
-    const miss = cert.items[1]!;
-
-    // A miss has an error and verified:false — both encoders refuse it.
-    expect(() => encodeCoseInclusionProof(miss, merkle, anchorFor())).toThrow(TypeError);
-    expect(() => encodeIetfInclusionProof(miss, merkle)).toThrow(TypeError);
-
-    // An otherwise-proven item forced to verified:false is also refused.
-    expect(() =>
-      encodeCoseInclusionProof({ ...proven, verified: false }, merkle, anchorFor()),
-    ).toThrow(TypeError);
-
-    // An out-of-range index on a proven-shaped item is refused.
-    expect(() => encodeCoseInclusionProof({ ...proven, index: 4 }, merkle, anchorFor())).toThrow(
-      TypeError,
-    );
   });
 
-  it('omits leaf_alg from the COSE map when the item has none', () => {
-    const leaves = makeLeaves(4);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[0]! }],
-    });
-    const cose = decodeCanonicalCbor(
-      encodeCoseInclusionProof(cert.items[0]!, merkle, anchorFor()),
-    ) as Record<string, CanonicalCborValue>;
-    expect('leaf_alg' in cose).toBe(false);
-  });
-});
-
-describe('hex case-insensitivity and malformed-hex handling', () => {
-  function uppercaseHexFields(cert: InclusionCertificateV1): InclusionCertificateV1 {
-    return {
-      ...cert,
-      merkle: { ...cert.merkle, root: cert.merkle.root.toUpperCase() },
-      items: cert.items.map((it) => ({
-        ...it,
-        leaf: it.leaf.toUpperCase(),
-        proof: it.proof.map((s) => s.toUpperCase()),
-      })),
+  it('decides by recomputing, never by the stored verdict', () => {
+    const reference = bytesToHex(encodeCoseInclusionProof(proven, merkle, anchor));
+    // A sound proof marked as failed, or spelled in upper case, is the same proof.
+    const relabelled = { ...proven, verified: false, error: 'x' };
+    const upper = {
+      ...proven,
+      leaf: proven.leaf.toUpperCase(),
+      proof: proven.proof.map((hex) => hex.toUpperCase()),
     };
-  }
+    expect(bytesToHex(encodeCoseInclusionProof(relabelled, merkle, anchor))).toBe(reference);
+    expect(bytesToHex(encodeCoseInclusionProof(upper, merkle, anchor))).toBe(reference);
 
-  it('verifies an uppercase-hex certificate identically to its lowercase form', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[0]! }, { leaf: leaves[5]! }],
+    // A proof that does not fold is refused, however the file labels it.
+    const forged = { ...proven, verified: true, proof: [...proven.proof].reverse() };
+    for (const item of [miss, forged, { ...proven, index: 8 }, { ...proven, leaf: 'zz' }]) {
+      expect(() => encodeCoseInclusionProof(item, merkle, anchor)).toThrow(TypeError);
+      expect(() => encodeIetfInclusionProof(item, merkle)).toThrow(TypeError);
+    }
+  });
+
+  it.each([
+    ['an upper-case transaction hash', merkle, anchorFor({ txHash: TX_HASH.toUpperCase() })],
+    ['an empty transaction hash', merkle, anchorFor({ txHash: '' })],
+    ['another tree algorithm', { ...merkle, treeAlg: 'rfc9162-sha512' }, anchor],
+    ['a root that is not 32 bytes', { ...merkle, root: new Uint8Array(31) }, anchor],
+  ])('refuses %s', (_name, badMerkle, badAnchor) => {
+    expect(() => encodeCoseInclusionProof(proven, badMerkle, badAnchor)).toThrow(TypeError);
+  });
+
+  it('reproduces the shared known-answer bytes', () => {
+    interface Kat {
+      readonly vectors: ReadonlyArray<{
+        readonly input: {
+          readonly leaves: ReadonlyArray<string>;
+          readonly anchor: {
+            readonly network: string;
+            readonly tx_hash: string;
+            readonly block_time: number;
+          };
+          readonly target: { readonly index: number; readonly leaf_alg?: string };
+        };
+        readonly expected: {
+          readonly root: string;
+          readonly ietf_inclusion_proof_cbor_hex: string;
+          readonly cose_inclusion_proof_cbor_hex: string;
+        };
+      }>;
+    }
+    const vector = fixture<Kat>('inclusion-certificate-kat.json').vectors[0]!;
+    const katLeaves = vector.input.leaves.map((hex) => hexToBytes(hex));
+    const katMerkle = merkleFor(katLeaves);
+    const katAnchor = anchorFor({
+      network: vector.input.anchor.network,
+      txHash: vector.input.anchor.tx_hash,
+      blockTime: vector.input.anchor.block_time,
     });
-
-    const lower = verifyInclusionCertificate(cert);
-    const upper = verifyInclusionCertificate(uppercaseHexFields(cert));
-
-    expect(upper.ok).toBe(true);
-    expect(upper.ok).toBe(lower.ok);
-    expect(upper.items.map((v) => v.verified)).toEqual(lower.items.map((v) => v.verified));
-    expect(upper.items.map((v) => v.verified)).toEqual([true, true]);
-  });
-
-  it('returns ok:false (never throws) when a leaf hex field has an embedded space', () => {
-    const leaves = makeLeaves(4);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[1]! }],
-    });
-    const spaced: InclusionCertificateV1 = {
-      ...cert,
-      items: [
-        {
-          ...cert.items[0]!,
-          leaf: `${cert.items[0]!.leaf.slice(0, 10)} ${cert.items[0]!.leaf.slice(11)}`,
-        },
-      ],
-    };
-
-    let result: ReturnType<typeof verifyInclusionCertificate> | undefined;
-    expect(() => {
-      result = verifyInclusionCertificate(spaced);
-    }).not.toThrow();
-    expect(result!.ok).toBe(false);
-    expect(result!.items[0]!.verified).toBe(false);
-    expect(typeof result!.items[0]!.error).toBe('string');
-  });
-
-  it('returns ok:false (never throws) when a proof sibling has whitespace', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[2]! }],
-    });
-    const sib = cert.items[0]!.proof[0]!;
-    const spaced: InclusionCertificateV1 = {
-      ...cert,
-      items: [
-        {
-          ...cert.items[0]!,
-          proof: [` ${sib.slice(1)}`, ...cert.items[0]!.proof.slice(1)],
-        },
-      ],
-    };
-    let result: ReturnType<typeof verifyInclusionCertificate> | undefined;
-    expect(() => {
-      result = verifyInclusionCertificate(spaced);
-    }).not.toThrow();
-    expect(result!.ok).toBe(false);
-    expect(result!.items[0]!.verified).toBe(false);
-  });
-
-  it('the COSE encoder accepts uppercase hex and emits the same bytes as lowercase', () => {
-    const leaves = makeLeaves(4);
-    const merkle = merkleFor(leaves);
-    const anchor = anchorFor();
-    const cert = buildInclusionCertificate({
-      anchor,
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[2]!, leafAlg: 'sha2-256' }],
-    });
-    const lowerCose = encodeCoseInclusionProof(cert.items[0]!, merkle, anchor);
-    const upperItem = {
-      ...cert.items[0]!,
-      leaf: cert.items[0]!.leaf.toUpperCase(),
-      proof: cert.items[0]!.proof.map((s) => s.toUpperCase()),
-    };
-    const upperAnchor = { ...anchor, txHash: anchor.txHash.toUpperCase() };
-    const upperCose = encodeCoseInclusionProof(upperItem, merkle, upperAnchor);
-    expect(bytesToHex(upperCose)).toBe(bytesToHex(lowerCose));
-  });
-});
-
-describe('wrong-length hex fields verify like the canonical TypeScript shape', () => {
-  // The verify path decodes hex without a 32-byte gate; a valid-hex-but-wrong-
-  // length root/sibling flows into the primitive, which returns false. So a
-  // wrong-length field is a non-verifying item, not a cert-level rejection and
-  // not an item-level error. The parity twins reproduce this exact result shape.
-  it('a wrong-length root keeps items (verified:false), no cert error, ok:false', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[0]! }, { leaf: leaves[3]! }],
-    });
-    // 31 bytes of valid hex — decodes fine, but is not a 32-byte root.
-    const shortRoot = cert.merkle.root.slice(0, 62);
-    const forged: InclusionCertificateV1 = {
-      ...cert,
-      merkle: { ...cert.merkle, root: shortRoot },
-    };
-    const result = verifyInclusionCertificate(forged);
-    expect(result.ok).toBe(false);
-    expect(result.error).toBeUndefined();
-    expect(result.items).toHaveLength(2);
-    expect(result.items.every((v) => v.verified === false)).toBe(true);
-    expect(result.items.every((v) => v.error === undefined)).toBe(true);
-  });
-
-  it('a wrong-length sibling keeps the item (verified:false), no item error, ok:false', () => {
-    const leaves = makeLeaves(8);
-    const merkle = merkleFor(leaves);
-    const cert = buildInclusionCertificate({
-      anchor: anchorFor(),
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[2]! }],
-    });
-    const sib = cert.items[0]!.proof[0]!;
-    const forged: InclusionCertificateV1 = {
-      ...cert,
-      items: [{ ...cert.items[0]!, proof: [sib.slice(0, 62), ...cert.items[0]!.proof.slice(1)] }],
-    };
-    const result = verifyInclusionCertificate(forged);
-    expect(result.ok).toBe(false);
-    expect(result.error).toBeUndefined();
-    expect(result.items).toHaveLength(1);
-    expect(result.items[0]!.verified).toBe(false);
-    expect(result.items[0]!.error).toBeUndefined();
-  });
-});
-
-describe('block_time range guard in the builder', () => {
-  const leaves = makeLeaves(4);
-  const merkle = merkleFor(leaves);
-
-  it('renders the fixed millisecond ISO shape for an in-range epoch', () => {
-    const cert = buildInclusionCertificate({
-      anchor: { ...anchorFor(), blockTime: 1_718_539_200 },
-      merkle,
-      leaves,
-      targets: [{ leaf: leaves[0]! }],
-    });
-    expect(cert.anchor.block_time_iso).toBe('2024-06-16T12:00:00.000Z');
-  });
-
-  it('throws on a negative block_time', () => {
-    expect(() =>
-      buildInclusionCertificate({
-        anchor: { ...anchorFor(), blockTime: -1 },
-        merkle,
-        leaves,
-        targets: [{ leaf: leaves[0]! }],
-      }),
-    ).toThrow();
-  });
-
-  it('throws on a block_time at or beyond year 10000', () => {
-    expect(() =>
-      buildInclusionCertificate({
-        anchor: { ...anchorFor(), blockTime: 253_402_300_800 },
-        merkle,
-        leaves,
-        targets: [{ leaf: leaves[0]! }],
-      }),
-    ).toThrow();
-  });
-});
-
-describe('fixed known vector — cross-language parity anchor', () => {
-  // A deterministic 4-leaf tree where leaf_i = SHA-256(<single byte i>), an
-  // anchor with tx_hash = "abcdef0123456789" repeated to 64 hex, and the item
-  // at index 2 with leaf_alg "sha2-256". The CBOR proofs are the byte-parity
-  // anchor: the Python and Rust certificate twins MUST reproduce the root hex,
-  // the bare IETF inclusion-proof CBOR, and the COSE CBOR hex byte-for-byte.
-  // JSON parity is field/value-level (a serializer's whitespace and number
-  // formatting differ across languages), so the twins match field values —
-  // including the fixed `generated_at` — not raw JSON bytes.
-  //
-  // The pinned constants come from the shared cross-language conformance vector
-  // so all SDK twins assert against one source of truth.
-  interface InclusionCertificateKatVector {
-    readonly name: string;
-    readonly input: {
-      readonly leaves: ReadonlyArray<string>;
-      readonly tree_size: number;
-      readonly anchor: {
-        readonly chain: 'cardano';
-        readonly network: string;
-        readonly tx_hash: string;
-        readonly metadata_label: 309;
-        readonly block_time: number;
-      };
-      readonly target: { readonly index: number; readonly leaf_alg?: string };
-    };
-    readonly expected: {
-      readonly root: string;
-      readonly leaf: string;
-      readonly inclusion_path: ReadonlyArray<string>;
-      readonly ietf_inclusion_proof_cbor_hex: string;
-      readonly cose_inclusion_proof_cbor_hex: string;
-    };
-  }
-  interface InclusionCertificateKatCorpus {
-    readonly version: number;
-    readonly primitive: string;
-    readonly tree_alg: string;
-    readonly vds: number;
-    readonly vectors: ReadonlyArray<InclusionCertificateKatVector>;
-  }
-
-  const corpus = JSON.parse(
-    fs.readFileSync(
-      nodePath.resolve(
-        nodePath.dirname(fileURLToPath(import.meta.url)),
-        '../../tests/fixtures/certificate/inclusion-certificate-kat.json',
-      ),
-      'utf8',
-    ),
-  ) as InclusionCertificateKatCorpus;
-
-  const vector = corpus.vectors[0]!;
-  const FIXED_GENERATED_AT = '2026-06-16T12:00:00.000Z';
-
-  const vectorLeaves = vector.input.leaves.map((hex) => hexToBytes(hex));
-  const anchor: CertificateAnchor = {
-    chain: vector.input.anchor.chain,
-    network: vector.input.anchor.network,
-    txHash: vector.input.anchor.tx_hash,
-    metadataLabel: vector.input.anchor.metadata_label,
-    blockTime: vector.input.anchor.block_time,
-  };
-  const targetIndex = vector.input.target.index;
-  const targetLeafAlg = vector.input.target.leaf_alg;
-
-  it('reproduces the expected root and COSE CBOR bytes exactly', () => {
-    const merkle = merkleFor(vectorLeaves);
-    expect(bytesToHex(merkle.root)).toBe(vector.expected.root);
-
-    const cert = buildInclusionCertificate({
-      anchor,
-      merkle,
-      leaves: vectorLeaves,
+    const leafAlg = vector.input.target.leaf_alg;
+    const katCert: InclusionCertificateV1 = buildInclusionCertificate({
+      anchor: katAnchor,
+      merkle: katMerkle,
+      leaves: katLeaves,
       targets: [
         {
-          leaf: vectorLeaves[targetIndex]!,
-          ...(targetLeafAlg !== undefined ? { leafAlg: targetLeafAlg } : {}),
+          leaf: katLeaves[vector.input.target.index]!,
+          ...(leafAlg !== undefined ? { leafAlg } : {}),
         },
       ],
-      generatedAt: FIXED_GENERATED_AT,
     });
-    const item = cert.items[0]!;
-
-    // The bare IETF inclusion proof is the `bstr .cbor` byte string the encoder
-    // returns (a CBOR byte string wrapping the `[tree_size, leaf_index,
-    // inclusion_path]` array). The shared vector pins that byte string directly.
-    const ietfBstr = encodeIetfInclusionProof(item, merkle);
-    expect(bytesToHex(ietfBstr)).toBe(vector.expected.ietf_inclusion_proof_cbor_hex);
-
-    // The full COSE map is the byte-identical cross-language anchor.
-    expect(bytesToHex(encodeCoseInclusionProof(item, merkle, anchor))).toBe(
+    expect(katCert.merkle.root).toBe(vector.expected.root);
+    expect(bytesToHex(encodeIetfInclusionProof(katCert.items[0]!, katMerkle))).toBe(
+      vector.expected.ietf_inclusion_proof_cbor_hex,
+    );
+    expect(bytesToHex(encodeCoseInclusionProof(katCert.items[0]!, katMerkle, katAnchor))).toBe(
       vector.expected.cose_inclusion_proof_cbor_hex,
     );
-  });
-
-  it('emits a reproducible certificate with the fixed generated_at and normative item key order', () => {
-    const merkle = merkleFor(vectorLeaves);
-    const cert = buildInclusionCertificate({
-      anchor,
-      merkle,
-      leaves: vectorLeaves,
-      targets: [{ leaf: vectorLeaves[targetIndex]!, leafAlg: 'sha2-256', label: 'contract.pdf' }],
-      generatedAt: FIXED_GENERATED_AT,
-    });
-
-    expect(cert.generated_at).toBe(FIXED_GENERATED_AT);
-    // Field-level JSON parity: item keys appear in the normative order.
-    expect(Object.keys(cert.items[0]!)).toEqual([
-      'leaf',
-      'leaf_alg',
-      'index',
-      'proof',
-      'verified',
-      'label',
-    ]);
-    // A target without leaf_alg/label omits exactly those keys, order intact.
-    const certPlain = buildInclusionCertificate({
-      anchor,
-      merkle,
-      leaves: vectorLeaves,
-      targets: [{ leaf: vectorLeaves[0]! }],
-      generatedAt: FIXED_GENERATED_AT,
-    });
-    expect(Object.keys(certPlain.items[0]!)).toEqual(['leaf', 'index', 'proof', 'verified']);
   });
 });

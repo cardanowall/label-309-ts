@@ -1,26 +1,27 @@
-#!/usr/bin/env node
-// Conformance CLI: single-tx verification against the Label 309 standalone
-// verifier.
+// The conformance command: one transaction through the standalone verifier,
+// its report as JSON on standard output, its verdict as the exit code.
 //
-// Exit codes mirror the verifier's four-state mapping; 4 and higher denote
-// verifier-host failures that are not record-attributable:
 //   0 = valid, 1 = failed, 2 = unverifiable, 3 = pending,
-//   4 = CLI input error or verifier-host runtime failure
+//   4 = the command itself failed: arguments it cannot use, or a run that
+//       ended without a report. Never a statement about a record.
+//
+// This module only exports functions; the executable is `bin.ts`.
 
+import { version as VERSION } from '../../package.json';
+import type { FetchOutbound } from '../fetch/transport';
 import {
-  KOIOS_MAINNET_URL,
   exitCodeForVerdict,
+  quoteForMessage,
   verifyReportToDict,
   verifyTx,
 } from '../verifier/index';
 
-const VERSION = '0.1.0';
+const NAME = 'cardanowall-sdk-conformance';
 
 interface ParsedArgs {
   readonly txHash: string | undefined;
   readonly gateways: ReadonlyArray<string>;
   readonly threshold: number | undefined;
-  readonly json: boolean;
   readonly showHelp: boolean;
   readonly showVersion: boolean;
   readonly error: string | undefined;
@@ -30,7 +31,6 @@ export function parseArgs(args: ReadonlyArray<string>): ParsedArgs {
   let txHash: string | undefined;
   const gateways: string[] = [];
   let threshold: number | undefined;
-  let json = true;
   let showHelp = false;
   let showVersion = false;
   let error: string | undefined;
@@ -42,7 +42,7 @@ export function parseArgs(args: ReadonlyArray<string>): ParsedArgs {
     } else if (arg === '--version' || arg === '-V') {
       showVersion = true;
     } else if (arg === '--json') {
-      json = true;
+      // The report is always JSON; the flag is accepted for scripts that pass it.
     } else if (arg === '--gateway') {
       const v = args[++i];
       if (v === undefined) {
@@ -52,40 +52,49 @@ export function parseArgs(args: ReadonlyArray<string>): ParsedArgs {
       gateways.push(v);
     } else if (arg === '--threshold') {
       const v = args[++i];
-      const n = Number(v);
-      if (v === undefined || !Number.isFinite(n) || !Number.isInteger(n) || n < 0) {
+      if (v === undefined || !/^[0-9]+$/.test(v)) {
         error = '--threshold requires a non-negative integer';
         break;
       }
-      threshold = n;
+      threshold = Number(v);
     } else if (arg.startsWith('-')) {
-      error = `unknown flag: ${arg}`;
+      error = `unknown flag: ${quoteForMessage(arg)}`;
       break;
     } else if (txHash === undefined) {
       txHash = arg;
     } else {
-      error = `unexpected positional argument: ${arg}`;
+      error = `unexpected positional argument: ${quoteForMessage(arg)}`;
       break;
     }
   }
 
-  return { txHash, gateways, threshold, json, showHelp, showVersion, error };
+  return { txHash, gateways, threshold, showHelp, showVersion, error };
 }
 
-const USAGE = `Usage: cardanowall-sdk-conformance <tx-hash> [--gateway <url>] [--threshold <n>] [--json]
-       cardanowall-sdk-conformance --version
-       cardanowall-sdk-conformance --help
+const USAGE = `Usage: ${NAME} <tx-hash> [--gateway <url>] [--threshold <n>] [--json]
+       ${NAME} --version
+       ${NAME} --help
 
-Runs the @cardanowall/sdk-ts standalone Label 309 verifier against a single
-Cardano transaction. Exit codes:
+Runs the standalone Label 309 verifier against one Cardano transaction and
+prints its report as JSON.
+
+  --gateway <url>   A Koios-compatible explorer to ask; repeat it to ask
+                    several in order. Default: the public Koios endpoint.
+  --threshold <n>   Blocks the transaction must be deep. Default 15.
+
+Exit codes:
   0 = valid, 1 = failed, 2 = unverifiable, 3 = pending,
-  4 = CLI input error or verifier-host runtime failure.`;
+  4 = the command itself failed (arguments, or a run without a report).`;
 
+/** Where a run of the command writes, and what it reaches the network through. */
 export interface RunIO {
   readonly stdout: (text: string) => void;
   readonly stderr: (text: string) => void;
+  /** A transport to use instead of the platform's `fetch`. */
+  readonly fetchOutbound?: FetchOutbound;
 }
 
+/** Run the command with `args` (without the program name). Returns the exit code. */
 export async function run(args: ReadonlyArray<string>, io: RunIO): Promise<number> {
   const parsed = parseArgs(args);
   if (parsed.showHelp) {
@@ -93,50 +102,29 @@ export async function run(args: ReadonlyArray<string>, io: RunIO): Promise<numbe
     return 0;
   }
   if (parsed.showVersion) {
-    io.stdout(`cardanowall-sdk-conformance ${VERSION}\n`);
+    io.stdout(`${NAME} ${VERSION}\n`);
     return 0;
   }
-  if (parsed.error !== undefined) {
-    io.stderr(`cardanowall-sdk-conformance: ${parsed.error}\n`);
-    io.stderr(USAGE + '\n');
+  const usageError =
+    parsed.error ?? (parsed.txHash === undefined ? '<tx-hash> is required' : undefined);
+  if (usageError !== undefined || parsed.txHash === undefined) {
+    io.stderr(`${NAME}: ${usageError}\n${USAGE}\n`);
     return 4;
   }
-  if (parsed.txHash === undefined) {
-    io.stderr('cardanowall-sdk-conformance: <tx-hash> is required\n');
-    io.stderr(USAGE + '\n');
-    return 4;
-  }
-  if (!/^[0-9a-f]{64}$/i.test(parsed.txHash)) {
-    io.stderr(
-      `cardanowall-sdk-conformance: invalid tx-hash (expected 64 hex chars): ${parsed.txHash}\n`,
-    );
-    return 4;
-  }
-
-  const gateways = parsed.gateways.length > 0 ? parsed.gateways : [KOIOS_MAINNET_URL];
 
   try {
     const report = await verifyTx({
-      txHash: parsed.txHash.toLowerCase(),
-      cardanoGatewayChain: gateways,
+      txHash: parsed.txHash,
+      ...(parsed.gateways.length > 0 ? { cardanoGatewayChain: parsed.gateways } : {}),
       ...(parsed.threshold !== undefined ? { confirmationDepthThreshold: parsed.threshold } : {}),
+      ...(io.fetchOutbound !== undefined ? { fetchOutbound: io.fetchOutbound } : {}),
     });
     io.stdout(JSON.stringify(verifyReportToDict(report), null, 2) + '\n');
     return exitCodeForVerdict(report);
   } catch (err) {
-    // A thrown error is a verifier-host runtime failure, not a verdict: it is
-    // never record-attributable and never masquerades as one.
-    io.stderr(
-      `cardanowall-sdk-conformance: verifier error: ${err instanceof Error ? err.message : String(err)}\n`,
-    );
+    // A run that throws has no report: an argument the verifier cannot work
+    // with, or a failure of the host. Neither says anything about a record.
+    io.stderr(`${NAME}: ${err instanceof Error ? err.message : String(err)}\n`);
     return 4;
   }
-}
-
-// Only run as a script when invoked directly (not when imported by tests).
-if (/cli\.(c?js|ts)$/.test(process.argv[1] ?? '')) {
-  void run(process.argv.slice(2), {
-    stdout: (text) => process.stdout.write(text),
-    stderr: (text) => process.stderr.write(text),
-  }).then((code) => process.exit(code));
 }

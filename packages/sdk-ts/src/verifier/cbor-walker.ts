@@ -26,109 +26,18 @@
 // shared transport step `reassembleLabel309Value` in
 // `@cardanowall/poe-standard/carriage`.
 
-interface CborHead {
-  readonly mt: number;
-  readonly ai: number;
-  readonly payloadStart: number;
-  readonly valueU64: number;
-}
-
-function readHead(bytes: Uint8Array, pos: number): CborHead {
-  if (pos >= bytes.length) {
-    throw new RangeError('MALFORMED_CBOR: truncated input (no head byte)');
-  }
-  const head = bytes[pos]!;
-  const mt = head >> 5;
-  const ai = head & 0x1f;
-  let p = pos + 1;
-  let valueU64: number;
-
-  if (ai < 24) {
-    valueU64 = ai;
-  } else if (ai === 24) {
-    if (p + 1 > bytes.length) {
-      throw new RangeError('MALFORMED_CBOR: truncated 1-byte argument');
-    }
-    valueU64 = bytes[p]!;
-    p += 1;
-  } else if (ai === 25) {
-    if (p + 2 > bytes.length) {
-      throw new RangeError('MALFORMED_CBOR: truncated 2-byte argument');
-    }
-    valueU64 = (bytes[p]! << 8) | bytes[p + 1]!;
-    p += 2;
-  } else if (ai === 26) {
-    if (p + 4 > bytes.length) {
-      throw new RangeError('MALFORMED_CBOR: truncated 4-byte argument');
-    }
-    valueU64 =
-      bytes[p]! * 0x1000000 + ((bytes[p + 1]! << 16) | (bytes[p + 2]! << 8) | bytes[p + 3]!);
-    p += 4;
-  } else if (ai === 27) {
-    if (p + 8 > bytes.length) {
-      throw new RangeError('MALFORMED_CBOR: truncated 8-byte argument');
-    }
-    let n = 0;
-    for (let k = 0; k < 8; k++) n = n * 256 + bytes[p + k]!;
-    if (n > Number.MAX_SAFE_INTEGER) {
-      throw new RangeError('MALFORMED_CBOR: 8-byte argument exceeds JavaScript safe integer range');
-    }
-    valueU64 = n;
-    p += 8;
-  } else if (ai === 31) {
-    throw new RangeError(
-      'MALFORMED_CBOR: indefinite-length encoding (ai=31) not allowed under canonical CBOR',
-    );
-  } else {
-    throw new RangeError(`MALFORMED_CBOR: reserved additional info ai=${ai}`);
-  }
-
-  return { mt, ai, payloadStart: p, valueU64 };
-}
-
-function skipCborItem(bytes: Uint8Array, pos: number): number {
-  const h = readHead(bytes, pos);
-  let p = h.payloadStart;
-  switch (h.mt) {
-    case 0:
-    case 1:
-      return p;
-    case 2:
-    case 3:
-      if (p + h.valueU64 > bytes.length) {
-        throw new RangeError(
-          `MALFORMED_CBOR: truncated ${h.mt === 2 ? 'byte' : 'text'} string payload`,
-        );
-      }
-      return p + h.valueU64;
-    case 4:
-      for (let i = 0; i < h.valueU64; i++) p = skipCborItem(bytes, p);
-      return p;
-    case 5:
-      for (let i = 0; i < h.valueU64 * 2; i++) p = skipCborItem(bytes, p);
-      return p;
-    case 6:
-      return skipCborItem(bytes, p);
-    case 7: {
-      if (h.ai < 24) return p;
-      if (h.ai === 24) {
-        if (p + 1 > bytes.length) {
-          throw new RangeError('MALFORMED_CBOR: truncated simple value');
-        }
-        return p + 1;
-      }
-      if (h.ai === 25 || h.ai === 26 || h.ai === 27) return p;
-      throw new RangeError(`MALFORMED_CBOR: unsupported major-7 ai=${h.ai}`);
-    }
-    default:
-      throw new RangeError(`MALFORMED_CBOR: unknown major type ${h.mt}`);
-  }
-}
+import {
+  assertSingleCborItem,
+  cborItemSpans,
+  cborMapEntries,
+  readCborHead,
+  type CborSpan,
+} from '@cardanowall/crypto-core/cbor';
 
 // CBOR tag 259 wraps the keyed-map auxiliary-data form (Conway).
-const CARDANO_AUX_DATA_TAG = 259;
-const POE_LABEL = 309;
-const AUX_DATA_HASH_BODY_KEY = 7;
+const CARDANO_AUX_DATA_TAG = 259n;
+const POE_LABEL = 309n;
+const AUX_DATA_HASH_BODY_KEY = 7n;
 
 /**
  * Byte-faithful components of a Cardano transaction, located by walking the
@@ -148,41 +57,34 @@ export interface TxComponents {
 }
 
 /**
- * Walk the transaction CBOR once and return its byte-faithful components.
+ * Slice the transaction CBOR into its byte-faithful components.
  * Accepts the four-element post-Alonzo shape `[body, witness_set, is_valid,
  * auxiliary_data]` and the three-element pre-Alonzo shape
  * `[body, witness_set, auxiliary_data]`. Throws
  * `RangeError("MALFORMED_CBOR: …")` on structural violations.
  */
 export function sliceTxComponents(txCbor: Uint8Array): TxComponents {
-  const txHead = readHead(txCbor, 0);
+  assertSingleCborItem(txCbor);
+  const txHead = readCborHead(txCbor, 0);
   if (txHead.mt !== 4) {
     throw new RangeError(`MALFORMED_CBOR: tx CBOR is not a CBOR array (major type ${txHead.mt})`);
   }
-  if (txHead.valueU64 !== 3 && txHead.valueU64 !== 4) {
+  const items = cborItemSpans(txCbor, txHead, 4);
+  if (items.length < 3) {
     throw new RangeError(
-      `MALFORMED_CBOR: tx CBOR array has ${txHead.valueU64} elements; expected 3 ([body, witness_set, auxiliary_data]) or 4 ([body, witness_set, is_valid, auxiliary_data])`,
+      `MALFORMED_CBOR: tx CBOR array has ${items.length} elements; expected 3 ([body, witness_set, auxiliary_data]) or 4 ([body, witness_set, is_valid, auxiliary_data])`,
     );
   }
-
-  const bodyStart = txHead.payloadStart;
-  const bodyEnd = skipCborItem(txCbor, bodyStart);
-  const witnessSetStart = bodyEnd;
-  const witnessSetEnd = skipCborItem(txCbor, witnessSetStart);
-  const auxStart = txHead.valueU64 === 4 ? skipCborItem(txCbor, witnessSetEnd) : witnessSetEnd; // skip is_valid in the four-element shape
-
-  const txBody = txCbor.slice(bodyStart, bodyEnd);
-  const witnessSet = txCbor.slice(witnessSetStart, witnessSetEnd);
-
-  if (auxStart >= txCbor.length) {
-    throw new RangeError('MALFORMED_CBOR: truncated tx (auxiliary_data missing)');
-  }
-  const auxFirstByte = txCbor[auxStart]!;
-  if (auxFirstByte === 0xf6 || auxFirstByte === 0xf7) {
-    return { txBody, witnessSet, auxiliaryData: null };
-  }
-  const auxEnd = skipCborItem(txCbor, auxStart);
-  return { txBody, witnessSet, auxiliaryData: txCbor.slice(auxStart, auxEnd) };
+  const slice = ({ start, end }: CborSpan): Uint8Array => txCbor.slice(start, end);
+  const aux = items[items.length - 1]!;
+  const auxFirstByte = txCbor[aux.start]!;
+  // `null` and `undefined` both mean the transaction carries no auxiliary data.
+  const hasAux = auxFirstByte !== 0xf6 && auxFirstByte !== 0xf7;
+  return {
+    txBody: slice(items[0]!),
+    witnessSet: slice(items[1]!),
+    auxiliaryData: hasAux ? slice(aux) : null,
+  };
 }
 
 /**
@@ -193,7 +95,8 @@ export function sliceTxComponents(txCbor: Uint8Array): TxComponents {
  */
 export interface UnwrappedAuxiliaryData {
   readonly label309: Uint8Array | null;
-  readonly metadataLabels: ReadonlyArray<number>;
+  /** A label above 2^53 - 1 is rounded to the nearest number. */
+  readonly metadataLabels: ReadonlyArray<number | string>;
 }
 
 /**
@@ -218,16 +121,17 @@ export interface UnwrappedAuxiliaryData {
  * `label309` is `null` and the caller emits METADATA_NOT_FOUND.
  */
 export function unwrapAuxiliaryData(auxBytes: Uint8Array): UnwrappedAuxiliaryData {
-  const head = readHead(auxBytes, 0);
+  assertSingleCborItem(auxBytes);
+  const head = readCborHead(auxBytes, 0);
   let metadataMapPos: number | null;
 
   if (head.mt === 6) {
-    if (head.valueU64 !== CARDANO_AUX_DATA_TAG) {
+    if (head.argument !== CARDANO_AUX_DATA_TAG) {
       throw new RangeError(
-        `MALFORMED_CBOR: auxiliary data carries CBOR tag ${head.valueU64}; only tag ${CARDANO_AUX_DATA_TAG} is an auxiliary-data envelope`,
+        `MALFORMED_CBOR: auxiliary data carries CBOR tag ${head.argument}; only tag ${CARDANO_AUX_DATA_TAG} is an auxiliary-data envelope`,
       );
     }
-    const inner = readHead(auxBytes, head.payloadStart);
+    const inner = readCborHead(auxBytes, head.payloadStart);
     if (inner.mt !== 5) {
       throw new RangeError(
         `MALFORMED_CBOR: tag-${CARDANO_AUX_DATA_TAG} auxiliary data must wrap a map (major type ${inner.mt})`,
@@ -236,19 +140,14 @@ export function unwrapAuxiliaryData(auxBytes: Uint8Array): UnwrappedAuxiliaryDat
     // Find integer key 0 (the transaction_metadata entry); other keys carry
     // scripts and are skipped without inspection.
     metadataMapPos = null;
-    let entryPos = inner.payloadStart;
-    for (let i = 0; i < inner.valueU64; i++) {
-      const keyHead = readHead(auxBytes, entryPos);
-      const valuePos = skipCborItem(auxBytes, entryPos);
-      if (keyHead.mt === 0 && keyHead.valueU64 === 0) {
-        metadataMapPos = valuePos;
-      }
-      entryPos = skipCborItem(auxBytes, valuePos);
+    for (const { key, value } of cborMapEntries(auxBytes, inner)) {
+      if (key.mt === 0 && key.argument === 0n) metadataMapPos = value.start;
     }
   } else if (head.mt === 4) {
-    if (head.valueU64 !== 2) {
+    const elements = cborItemSpans(auxBytes, head, 2).length;
+    if (elements !== 2) {
       throw new RangeError(
-        `MALFORMED_CBOR: untagged auxiliary-data array must be the two-element [transaction_metadata, auxiliary_scripts] form (got ${head.valueU64} elements)`,
+        `MALFORMED_CBOR: untagged auxiliary-data array must be the two-element [transaction_metadata, auxiliary_scripts] form (got ${elements} elements)`,
       );
     }
     metadataMapPos = head.payloadStart;
@@ -265,35 +164,32 @@ export function unwrapAuxiliaryData(auxBytes: Uint8Array): UnwrappedAuxiliaryDat
     return { label309: null, metadataLabels: [] };
   }
 
-  const metaHead = readHead(auxBytes, metadataMapPos);
+  const metaHead = readCborHead(auxBytes, metadataMapPos);
   if (metaHead.mt !== 5) {
     throw new RangeError(
       `MALFORMED_CBOR: transaction metadata is not a CBOR map (major type ${metaHead.mt})`,
     );
   }
-  const labels: number[] = [];
+  const labels: bigint[] = [];
   let label309: Uint8Array | null = null;
-  let pairPos = metaHead.payloadStart;
-  for (let i = 0; i < metaHead.valueU64; i++) {
-    const keyHead = readHead(auxBytes, pairPos);
+  for (const { key, value } of cborMapEntries(auxBytes, metaHead)) {
     // The ledger pins metadata labels as unsigned integers; any other key
     // type cannot appear in on-chain transaction metadata.
-    if (keyHead.mt !== 0) {
+    if (key.mt !== 0) {
       throw new RangeError(
-        `MALFORMED_CBOR: metadata map key has major type ${keyHead.mt}; metadata labels are unsigned integers`,
+        `MALFORMED_CBOR: metadata map key has major type ${key.mt}; metadata labels are unsigned integers`,
       );
     }
-    const keyVal = keyHead.valueU64;
-    labels.push(keyVal);
-    const valueStart = skipCborItem(auxBytes, pairPos);
-    const valueEnd = skipCborItem(auxBytes, valueStart);
-    if (keyVal === POE_LABEL) {
-      label309 = auxBytes.slice(valueStart, valueEnd);
-    }
-    pairPos = valueEnd;
+    labels.push(key.argument);
+    if (key.argument === POE_LABEL) label309 = auxBytes.slice(value.start, value.end);
   }
-  labels.sort((a, b) => a - b);
-  return { label309, metadataLabels: labels };
+  labels.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return { label309, metadataLabels: labels.map(exactInteger) };
+}
+
+/** An unsigned integer as a number where a number carries it exactly, else its decimal digits. */
+export function exactInteger(value: bigint): number | string {
+  return value <= Number.MAX_SAFE_INTEGER ? Number(value) : value.toString();
 }
 
 /**
@@ -302,27 +198,22 @@ export function unwrapAuxiliaryData(auxBytes: Uint8Array): UnwrappedAuxiliaryDat
  * `RangeError("MALFORMED_CBOR: …")` when the body is not a CBOR map.
  */
 export function auxiliaryDataHashFromTxBody(txBody: Uint8Array): Uint8Array | null {
-  const head = readHead(txBody, 0);
+  const head = readCborHead(txBody, 0);
   if (head.mt !== 5) {
     throw new RangeError(
       `MALFORMED_CBOR: transaction body is not a CBOR map (major type ${head.mt})`,
     );
   }
-  let pairPos = head.payloadStart;
-  for (let i = 0; i < head.valueU64; i++) {
-    const keyHead = readHead(txBody, pairPos);
-    const valueStart = skipCborItem(txBody, pairPos);
-    const valueEnd = skipCborItem(txBody, valueStart);
-    if (keyHead.mt === 0 && keyHead.valueU64 === AUX_DATA_HASH_BODY_KEY) {
-      const valueHead = readHead(txBody, valueStart);
-      if (valueHead.mt !== 2) {
+  for (const { key, value } of cborMapEntries(txBody, head)) {
+    if (key.mt === 0 && key.argument === AUX_DATA_HASH_BODY_KEY) {
+      const valueHead = readCborHead(txBody, value.start);
+      if (valueHead.mt !== 2 || valueHead.indefinite) {
         throw new RangeError(
-          `MALFORMED_CBOR: auxiliary_data_hash (body key 7) is not a byte string (major type ${valueHead.mt})`,
+          `MALFORMED_CBOR: auxiliary_data_hash (body key 7) is not a definite-length byte string (major type ${valueHead.mt})`,
         );
       }
-      return txBody.slice(valueHead.payloadStart, valueEnd);
+      return txBody.slice(valueHead.payloadStart, value.end);
     }
-    pairPos = valueEnd;
   }
   return null;
 }

@@ -3,10 +3,9 @@
 // test fails with an informative diagnostic.
 //
 // Two confirmation paths are supported:
-//   * Koios   — `/tx_cbor` + `/tx_info` (block_height) + `/tip` (block_height).
-//   * Blockfrost — `/txs/{hash}/cbor` + `/txs/{hash}` + `/blocks/latest`.
-// The verifier derives confirmations as `max(0, tipHeight - txHeight + 1)`
-// (blocks + 1) on both paths.
+//   * Koios: `/tx_cbor` + `/tx_info` (block_height) + `/tip` (block_height).
+//   * Blockfrost: `/txs/{hash}/cbor` + `/txs/{hash}` + `/blocks/latest`.
+// On both, the depth is the tip height minus the block height, plus one.
 
 import type {
   FetchOutbound,
@@ -17,7 +16,7 @@ import type {
 import type { MainnetCorpusRecord } from './_corpus-schema';
 
 function jsonResponse(value: unknown): FetchOutboundResult {
-  return { status: 200, bytes: new TextEncoder().encode(JSON.stringify(value)), durationMs: 1 };
+  return { status: 200, body: new TextEncoder().encode(JSON.stringify(value)) };
 }
 
 function hexToBytes(hex: string): Uint8Array {
@@ -30,7 +29,7 @@ function hexToBytes(hex: string): Uint8Array {
 }
 
 function bytesResponse(bytes: Uint8Array): FetchOutboundResult {
-  return { status: 200, bytes, durationMs: 1 };
+  return { status: 200, body: bytes };
 }
 
 export function stubFetchFromCorpusRecord(record: MainnetCorpusRecord): FetchOutbound {

@@ -19,9 +19,10 @@ import { describe, expect, it } from 'vitest';
 
 import { mlkem768x25519Keygen } from '../kem/mlkem768x25519';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { eciesSealedPoeUnwrap } from './unwrap';
-import { eciesSealedPoeWrap, type Mlkem768X25519Slot, type SealedEnvelope } from './wrap';
-import type { ItemHashes } from './transcript';
+import { type Mlkem768X25519Slot, type SealedEnvelope } from './wrap';
+import type { ItemHashes } from './content-hashes';
 
 function fillBytes(b: number, n: number): Uint8Array {
   const out = new Uint8Array(n);
@@ -36,15 +37,14 @@ describe('sealed-poe unwrap (hybrid) — slots_mac covers kem_ct', () => {
 
     const plaintext = new TextEncoder().encode('hybrid-slots-mac-kem-ct-coverage');
     const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-    const out = eciesSealedPoeWrap({
+    const out = eciesSealedPoeWrapDeterministic({
       plaintext,
       hashes,
       recipientPublicKeys: [keyA.publicKey, keyB.publicKey],
       kem: 'mlkem768x25519',
       cek: fillBytes(0xab, 32),
       nonce: fillBytes(0xcd, 24),
-      eseeds: [fillBytes(0xe1, 64), fillBytes(0xe2, 64)],
-      skipShuffle: true,
+      ephemeralSecrets: [fillBytes(0xe1, 64), fillBytes(0xe2, 64)],
     });
     if (out.envelope.kem !== 'mlkem768x25519') throw new Error('expected hybrid');
 

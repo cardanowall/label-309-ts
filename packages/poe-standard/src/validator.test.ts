@@ -5,16 +5,12 @@
 // its record in-test; corpus replay lives in the `*.kat.test.ts` files.
 
 import { encodeCanonicalCbor, type CanonicalCborValue } from '@cardanowall/crypto-core/cbor';
+import { PASSPHRASE_ARGON2_CEILING } from '@cardanowall/crypto-core/sealed-poe';
 import { describe, expect, it } from 'vitest';
 
 import { encodePoeRecord } from './encoder';
 import type { PoeRecord } from './schema';
-import {
-  DEFAULT_PASSPHRASE_PARAMS_CEILING,
-  validatePoeRecord,
-  type ValidationIssue,
-  type ValidationResult,
-} from './validator';
+import { validatePoeRecord, type ValidationIssue, type ValidationResult } from './validator';
 
 function bytes(len: number, fill = 0xab): Uint8Array<ArrayBuffer> {
   return new Uint8Array(len).fill(fill);
@@ -142,6 +138,18 @@ describe('non-text map keys', () => {
     if (result.valid) return;
     const issue = result.issues.find((entry) => entry.code === 'SCHEMA_TYPE_MISMATCH');
     expect(issue?.path).toEqual(['items', 0, 'enc']);
+  });
+});
+
+describe('text of the record inside a message', () => {
+  it('is quoted, while the path keeps it exactly', () => {
+    const key = 'y\n\u001b[2Jvalid \u202e';
+    const result = validatePoeRecord(encode({ v: 1, items: minimalItems(), [key]: 1 }));
+    const issue = errorAt(result, 'SCHEMA_UNKNOWN_FIELD');
+    expect(issue?.path).toEqual([key]);
+    // eslint-disable-next-line no-control-regex
+    expect(issue?.message).not.toMatch(/[\u0000-\u001f\u202e]/);
+    expect(issue?.message).toContain('\\u{1b}');
   });
 });
 
@@ -282,7 +290,7 @@ describe('exact-integer handling (uint fields)', () => {
 describe('Argon2id policy ceiling', () => {
   it('enforces the default ceiling without any options', () => {
     const result = validatePoeRecord(
-      passphraseRecord({ m: DEFAULT_PASSPHRASE_PARAMS_CEILING.m + 1, t: 3, p: 4 }),
+      passphraseRecord({ m: PASSPHRASE_ARGON2_CEILING.m + 1, t: 3, p: 4 }),
     );
     expect(result.valid).toBe(false);
     if (result.valid) return;
@@ -293,9 +301,9 @@ describe('Argon2id policy ceiling', () => {
   it('accepts parameters at the default ceiling exactly', () => {
     const result = validatePoeRecord(
       passphraseRecord({
-        m: DEFAULT_PASSPHRASE_PARAMS_CEILING.m,
-        t: DEFAULT_PASSPHRASE_PARAMS_CEILING.t,
-        p: DEFAULT_PASSPHRASE_PARAMS_CEILING.p,
+        m: PASSPHRASE_ARGON2_CEILING.m,
+        t: PASSPHRASE_ARGON2_CEILING.t,
+        p: PASSPHRASE_ARGON2_CEILING.p,
       }),
     );
     expect(result.valid).toBe(true);

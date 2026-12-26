@@ -1,13 +1,13 @@
 // Pins the prepared-seal cross-SDK parity vectors
-// (tests/fixtures/prepared-seal/): the exact `prepared_seal_json_v1`
-// serialization, the fingerprint, the per-item derivations, and the record
-// bytes a deterministic `sealPrepare` run produces. The Rust and Python SDKs
-// assert byte-identical values from mirrored copies of the same fixtures, so
-// the portable artifact cannot drift between implementations.
+// (tests/fixtures/prepared-seal/): the exact portable serialization, the
+// fingerprint, the per-item derivations, and the record bytes a deterministic
+// prepare run produces. The Rust and Python SDKs assert byte-identical values
+// from mirrored copies of the same fixtures, so the portable artifact cannot
+// drift between implementations.
 //
-// The vector set spans both the recipient path (a portable `prepared_seal_json`
-// plus co-hash under `hash_algs`) and the passphrase path (no portable form —
-// the vector pins only the derived values a `passphraseSealPrepare` reproduces).
+// The vector set spans the recipient path (`prepared_seal_json_v1`, plus
+// co-hash under `hash_algs`) and the passphrase path
+// (`prepared_passphrase_seal_json_v1`).
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,6 +26,8 @@ import {
   encodePassphraseSealedRecord,
   encodeSealedRecord,
   passphraseSealPrepareWithRng,
+  preparedPassphraseSealFromJson,
+  preparedPassphraseSealToJson,
   preparedSealFromJson,
   preparedSealToJson,
   sealPrepareWithRng,
@@ -50,7 +52,6 @@ interface PreparedSealVector {
     readonly prepared_seal_json: string;
     readonly prepared_sha256: string;
     readonly item_ids: readonly string[];
-    readonly upload_idempotency_keys: readonly string[];
     readonly record_hex: string;
   };
 }
@@ -67,9 +68,9 @@ interface PassphraseSealVector {
   readonly supersedes: null;
   readonly signers: null;
   readonly expected: {
+    readonly prepared_seal_json: string;
     readonly prepared_sha256: string;
     readonly item_ids: readonly string[];
-    readonly upload_idempotency_keys: readonly string[];
     readonly record_hex: string;
   };
 }
@@ -138,9 +139,6 @@ async function runVector(name: string): Promise<void> {
   expect(preparedSealToJson(prepared)).toBe(vector.expected.prepared_seal_json);
   expect(prepared.preparedSha256).toBe(vector.expected.prepared_sha256);
   expect(prepared.items.map((item) => item.itemId)).toEqual([...vector.expected.item_ids]);
-  expect(prepared.items.map((_, index) => prepared.uploadIdempotencyKey(index))).toEqual([
-    ...vector.expected.upload_idempotency_keys,
-  ]);
 
   // The record bytes for the pinned uris, unsigned, no supersedes.
   expect(vector.supersedes).toBeNull();
@@ -176,18 +174,32 @@ async function runPassphraseVector(name: string): Promise<void> {
     counterRng(vector.deterministic_rng.start),
   );
 
-  // The passphrase artifact has no portable `to_json` form, so the vector pins
-  // the byte-deterministic derivations directly.
+  // The portable serialization must match byte-for-byte.
+  expect(preparedPassphraseSealToJson(prepared)).toBe(vector.expected.prepared_seal_json);
   expect(prepared.preparedSha256).toBe(vector.expected.prepared_sha256);
   expect(prepared.items.map((item) => item.itemId)).toEqual([...vector.expected.item_ids]);
-  expect(prepared.items.map((_, index) => prepared.uploadIdempotencyKey(index))).toEqual([
-    ...vector.expected.upload_idempotency_keys,
-  ]);
 
   expect(vector.supersedes).toBeNull();
   expect(vector.signers).toBeNull();
   const record = await encodePassphraseSealedRecord(prepared, vector.uris);
   expect(bytesToHex(record)).toBe(vector.expected.record_hex);
+
+  // The pinned serialization round-trips through the parser with its
+  // fingerprint verified, re-serializes to the identical string, and yields
+  // the same record without the passphrase ever being supplied again.
+  const parsed = preparedPassphraseSealFromJson(vector.expected.prepared_seal_json);
+  expect(preparedPassphraseSealToJson(parsed)).toBe(vector.expected.prepared_seal_json);
+  expect(parsed.preparedSha256).toBe(vector.expected.prepared_sha256);
+  expect(bytesToHex(await encodePassphraseSealedRecord(parsed, vector.uris))).toBe(
+    vector.expected.record_hex,
+  );
+
+  // The document carries nothing secret: not the passphrase, not the plaintext.
+  expect(vector.expected.prepared_seal_json).not.toContain(vector.passphrase);
+  for (const hex of vector.plaintexts_hex) {
+    const plaintext = new TextDecoder().decode(hexToBytes(hex));
+    expect(vector.expected.prepared_seal_json).not.toContain(plaintext);
+  }
 }
 
 describe('prepared-seal cross-SDK parity vectors', () => {

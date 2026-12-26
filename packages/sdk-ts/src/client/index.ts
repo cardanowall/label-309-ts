@@ -4,9 +4,11 @@ export { Label309Client } from './label-309-client';
 export { AccountNamespace } from './account';
 export { PoeNamespace } from './poe';
 export { RecordsNamespace } from './records';
-export { PublishError } from './publish';
+export { PublishError, priceAfterStoring, priceWhileStoring } from './publish';
+export type { FileToStore, StoredForPublish, StoringForPublish } from './publish';
 export {
   PREPARED_SEAL_JSON_VERSION,
+  PREPARED_PASSPHRASE_SEAL_JSON_VERSION,
   DEFAULT_PASSPHRASE_KDF_PARAMS,
   PreparedSeal,
   PreparedSealItem,
@@ -19,21 +21,14 @@ export {
   encodePassphraseSealedRecord,
   preparedSealFromJson,
   preparedSealToJson,
-  publishSealed,
-  publishPassphraseSealed,
-  quotePreparedSeal,
-  quotePreparedPassphraseSeal,
+  preparedPassphraseSealFromJson,
+  preparedPassphraseSealToJson,
   sealPrepare,
-  sealPrepareWithRng,
   passphraseSealPrepare,
-  passphraseSealPrepareWithRng,
   sealedRecord,
   passphraseSealedRecord,
-  submitSealed,
-  submitPassphraseSealed,
 } from './sealed';
 export type {
-  DeterministicRng,
   PassphraseKdfParams,
   PassphraseSealPrepareInput,
   PublishSealedInput,
@@ -43,20 +38,26 @@ export type {
   SealPrepareInput,
   SealPrepareItem,
   SealedSubmission,
+  SealedSubmitOptions,
+  SealedUploadSession,
   SubmitSealedInput,
   SubmitPassphraseSealedInput,
   UploadReceipt,
 } from './sealed';
 export { InvalidUploadReceiptError } from './invalid-upload-receipt-error';
+export { MalformedResponseError } from './malformed-response-error';
 export { MaxUsdExceededError } from './max-usd-exceeded-error';
 export { PartialUploadError } from './partial-upload-error';
 export { PoeFailedError } from './poe-failed-error';
 export { PoeWaitTimeoutError } from './poe-wait-timeout-error';
+export { RequestTimeoutError } from './request-timeout-error';
 export {
   ResumableUploadError,
   DEFAULT_RESUMABLE_THRESHOLD_BYTES,
   DEFAULT_RESUMABLE_CHUNK_BYTES,
+  sessionLeftBy,
 } from './resumable-upload';
+export type { ResumableUploadErrorCode } from './resumable-upload';
 export { toResumableSource } from './resumable-source';
 export type { ResumableSource, ResumableSourceInput } from './resumable-source';
 
@@ -66,6 +67,7 @@ export {
   type ProblemDetails,
   type ProblemErrorEntry,
 } from './http-error';
+export { AccountInArrearsError } from './account-in-arrears-error';
 export { BatchEmptyError } from './batch-empty-error';
 export { BatchTooLargeError } from './batch-too-large-error';
 export { ForbiddenError } from './forbidden-error';
@@ -90,6 +92,7 @@ export { parseHttpError } from './parse-http-error';
 
 export type {
   AccountBalance,
+  ClientTimeouts,
   Label309ClientConfig,
   ConformanceProfile,
   FetchImpl,
@@ -116,16 +119,17 @@ export type {
   QuoteResponse,
   RecordResource,
   RecordScheme,
-  RecordSignature,
   RecordStatus,
   RecordsCountInput,
   RecordsCountResponse,
+  RecordsFilter,
   RecordsListInput,
   RecordsListResponse,
   Signer,
   StorageTarget,
   SupportedHashAlg,
   UploadProgress,
+  UploadAcceptedEntry,
   UploadAttemptCommitted,
   UploadAttemptReleased,
   UploadAttemptReleaseReason,

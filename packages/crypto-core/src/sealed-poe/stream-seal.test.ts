@@ -1,12 +1,13 @@
-// Byte-parity tests for the high-level streaming seal / unwrap wrappers
-// (`sealStream` / `unwrapStream`). The streamed output MUST be byte-identical to
-// the buffered `eciesSealedPoeWrap` / `eciesSealedPoeUnwrap` path, so these tests
-// use the EXISTING pinned vectors (`wrap-*.json`, `unwrap-*.json`) as the oracle
-// — no new crypto vectors. The load-bearing proof is that source read boundaries
-// are NOT STREAM chunk boundaries, so the streamed plaintext is fed in odd-sized
-// producer chunks (1 B, 65535, 65537, exact 64 KiB, exact 2×64 KiB) and the
-// concatenated ciphertext is asserted against the buffered output. Tampering a
-// sealed chunk must surface as TAMPERED_CIPHERTEXT.
+// The high-level streaming seal / unwrap wrappers (`sealStream` /
+// `unwrapStream`). The streamed output MUST be byte-identical to the buffered
+// `eciesSealedPoeWrap` / `eciesSealedPoeUnwrap` path, so the byte-parity tests
+// use the pinned vectors (`wrap-*.json`, `unwrap-*.json`) as the oracle. The
+// load-bearing proof is that source read boundaries are NOT STREAM chunk
+// boundaries, so the streamed plaintext is fed in odd-sized producer chunks
+// (1 B, 65535, 65537, exact 64 KiB, exact 2×64 KiB) and the concatenated
+// ciphertext is asserted against the buffered output. The rest pins how a
+// stream ends: normally only for an item that opened in full, with a
+// `SealedStreamError` naming the reason otherwise.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,10 +17,12 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { describe, expect, it } from 'vitest';
 
 import { x25519PublicKey } from '../kem/x25519';
+import { eciesSealedPoeWrapDeterministic, sealStreamDeterministic } from '../testing';
 
-import { CHUNK_SIZE } from './stream';
+import type { ItemHashes } from './content-hashes';
+import { EciesSealedPoeError, SealedStreamError } from './errors';
+import { CHUNK_SIZE, SEALED_CHUNK_SIZE } from './stream';
 import { sealStream, unwrapStream } from './stream-seal';
-import type { ItemHashes } from './transcript';
 import { eciesSealedPoeUnwrap } from './unwrap';
 import {
   eciesSealedPoeWrap,
@@ -116,14 +119,14 @@ describe('sealStream — byte-identical ciphertext against pinned wrap vectors',
     // every one must reproduce the pinned ciphertext byte-for-byte.
     for (const readSize of READ_SIZES) {
       it(`${vector.name}: producer reads of ${readSize || 'whole'} → pinned ciphertext`, async () => {
-        const { envelope, ciphertext } = await sealStream({
+        const { envelope, ciphertext } = await sealStreamDeterministic({
           plaintext: chunkedSource(plaintext, readSize),
           recipientPublicKeys: vector.recipient_publics_hex.map(hexToBytes),
           hashes: hashesFromHex(vector.hashes),
           cek: hexToBytes(vector.cek_hex),
           nonce: hexToBytes(vector.nonce_hex),
           ephemeralSecrets: vector.ephemeral_secrets_hex.map(hexToBytes),
-          skipShuffle: true,
+          kem: 'x25519',
         });
         // The envelope is resolved up front and matches the buffered wrap.
         expect(envelope.kem).toBe('x25519');
@@ -167,25 +170,25 @@ describe('sealStream — equals the buffered seal across the chunk boundary', ()
   for (const { name, length } of lengths) {
     const plaintext = patterned(length);
     const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-    const buffered = eciesSealedPoeWrap({
+    const buffered = eciesSealedPoeWrapDeterministic({
       plaintext,
       hashes,
       recipientPublicKeys,
       cek,
       nonce,
       ephemeralSecrets,
-      skipShuffle: true,
+      kem: 'x25519',
     });
     for (const readSize of READ_SIZES) {
       it(`${name} (${length} B), producer reads of ${readSize || 'whole'}`, async () => {
-        const { envelope, ciphertext } = await sealStream({
+        const { envelope, ciphertext } = await sealStreamDeterministic({
           plaintext: chunkedSource(plaintext, readSize),
           recipientPublicKeys,
           hashes,
           cek,
           nonce,
           ephemeralSecrets,
-          skipShuffle: true,
+          kem: 'x25519',
         });
         expect(bytesToHex(envelope.slots_mac)).toBe(bytesToHex(buffered.envelope.slots_mac));
         expect(bytesToHex(await collect(ciphertext))).toBe(bytesToHex(buffered.ciphertext));
@@ -268,15 +271,13 @@ describe('unwrapStream — byte-identical plaintext against pinned unwrap vector
     const recipientSecretKey = hexToBytes(vector.recipient_secrets_hex[0]!);
     for (const readSize of READ_SIZES) {
       it(`${vector.name}: ciphertext reads of ${readSize || 'whole'} → pinned plaintext`, async () => {
-        const { outcome, plaintext } = unwrapStream({
+        const { plaintext } = unwrapStream({
           envelope,
           ciphertext: chunkedSource(ciphertext, readSize),
           hashes,
           keys: { recipientSecretKey },
         });
-        const recovered = await collect(plaintext);
-        expect(await outcome).toEqual({ matched: true });
-        expect(bytesToHex(recovered)).toBe(vector.expected_plaintext_hex);
+        expect(bytesToHex(await collect(plaintext))).toBe(vector.expected_plaintext_hex);
       });
     }
   }
@@ -302,22 +303,16 @@ describe('unwrapStream — equals the buffered unwrap across the chunk boundary'
   for (const length of lengths) {
     const plaintext = patterned(length);
     const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-    const sealed = eciesSealedPoeWrap({
-      plaintext,
-      hashes,
-      recipientPublicKeys,
-      skipShuffle: true,
-    });
+    const sealed = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, kem: 'x25519' });
     for (const readSize of READ_SIZES) {
       it(`${length} B, ciphertext reads of ${readSize || 'whole'}`, async () => {
-        const { outcome, plaintext: out } = unwrapStream({
+        const { plaintext: out } = unwrapStream({
           envelope: sealed.envelope,
           ciphertext: chunkedSource(sealed.ciphertext, readSize),
           hashes,
           keys: { recipientSecretKey: priv },
         });
         const recovered = await collect(out);
-        expect(await outcome).toEqual({ matched: true });
         expect(bytesToHex(recovered)).toBe(bytesToHex(plaintext));
         // And the buffered unwrap recovers the same bytes (oracle cross-check).
         const buffered = eciesSealedPoeUnwrap({
@@ -334,55 +329,217 @@ describe('unwrapStream — equals the buffered unwrap across the chunk boundary'
 });
 
 // ---------------------------------------------------------------------------
-// Tamper + wrong-key outcomes
+// How a plaintext stream ends
 // ---------------------------------------------------------------------------
 
-describe('unwrapStream — tamper and wrong-key outcomes', () => {
+// Drains `iter` and reports how it ended: the bytes handed out before the end,
+// and the error that ended it (undefined for a normal end).
+async function drain(
+  iter: AsyncIterable<Uint8Array>,
+): Promise<{ released: Uint8Array; error: unknown }> {
+  const parts: Uint8Array[] = [];
+  let error: unknown;
+  try {
+    for await (const part of iter) parts.push(part);
+  } catch (e) {
+    error = e;
+  }
+  const released = new Uint8Array(parts.reduce((n, part) => n + part.length, 0));
+  let off = 0;
+  for (const part of parts) {
+    released.set(part, off);
+    off += part.length;
+  }
+  return { released, error };
+}
+
+describe('unwrapStream: every ending but a full open throws a SealedStreamError', () => {
   const priv = new Uint8Array(32).fill(0x55);
-  const recipientPublicKeys = [x25519PublicKey({ secretKey: priv })];
+  const recipientPublicKeys = [
+    x25519PublicKey({ secretKey: priv }),
+    x25519PublicKey({ secretKey: new Uint8Array(32).fill(0x56) }),
+  ];
   const plaintext = patterned(CHUNK_SIZE + 100); // spans two chunks
   const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-  const sealed = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, skipShuffle: true });
+  const sealed = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, kem: 'x25519' });
 
-  it('a flipped sealed byte resolves outcome=TAMPERED_CIPHERTEXT and throws from the iterable', async () => {
-    const tampered = Uint8Array.from(sealed.ciphertext);
-    tampered[3]! ^= 0x80; // ciphertext byte in the first chunk
-    const { outcome, plaintext: out } = unwrapStream({
+  const open = (
+    overrides: Partial<Parameters<typeof unwrapStream>[0]>,
+  ): AsyncIterable<Uint8Array> =>
+    unwrapStream({
       envelope: sealed.envelope,
-      ciphertext: chunkedSource(tampered, 0),
+      ciphertext: chunkedSource(sealed.ciphertext, 12345),
       hashes,
       keys: { recipientSecretKey: priv },
-    });
-    // Draining the iterable must throw the tamper (a draining consumer cannot
-    // mistake it for success)...
-    await expect(collect(out)).rejects.toMatchObject({ code: 'TAMPERED_CIPHERTEXT' });
-    // ...and the checkable outcome resolves (never rejects) to the same verdict.
-    expect(await outcome).toEqual({ matched: false, reason: 'TAMPERED_CIPHERTEXT' });
+      ...overrides,
+    }).plaintext;
+
+  const endings: Array<{ name: string; ciphertext: Uint8Array; released: number }> = [
+    {
+      name: 'a flipped byte in the first chunk',
+      ciphertext: Uint8Array.from(sealed.ciphertext, (b, i) => (i === 3 ? b ^ 0x80 : b)),
+      released: 0,
+    },
+    {
+      name: 'a flipped byte in the last chunk',
+      ciphertext: Uint8Array.from(sealed.ciphertext, (b, i) =>
+        i === SEALED_CHUNK_SIZE + 5 ? b ^ 0x01 : b,
+      ),
+      released: CHUNK_SIZE,
+    },
+    {
+      name: 'a body cut after its first chunk',
+      ciphertext: sealed.ciphertext.subarray(0, SEALED_CHUNK_SIZE),
+      released: 0,
+    },
+    {
+      name: 'a body cut inside its last chunk',
+      ciphertext: sealed.ciphertext.subarray(0, sealed.ciphertext.length - 1),
+      released: CHUNK_SIZE,
+    },
+    {
+      name: 'bytes after the last chunk',
+      ciphertext: Uint8Array.of(...sealed.ciphertext, 0x00),
+      released: CHUNK_SIZE,
+    },
+    { name: 'no bytes at all', ciphertext: new Uint8Array(0), released: 0 },
+  ];
+
+  it.each(endings)('$name: TAMPERED_CIPHERTEXT', async ({ ciphertext, released }) => {
+    const ending = await drain(open({ ciphertext: chunkedSource(ciphertext, 12345) }));
+    expect(ending.error).toBeInstanceOf(SealedStreamError);
+    expect(ending.error).toMatchObject({ reason: 'TAMPERED_CIPHERTEXT' });
+    // Only whole authenticated chunks before the fault were handed out, and
+    // never the last one.
+    expect(bytesToHex(ending.released)).toBe(bytesToHex(plaintext.subarray(0, released)));
   });
 
-  it('truncation that drops the final chunk resolves TAMPERED_CIPHERTEXT', async () => {
-    const truncated = sealed.ciphertext.subarray(0, CHUNK_SIZE + 16); // keep only the first sealed chunk
-    const { outcome, plaintext: out } = unwrapStream({
-      envelope: sealed.envelope,
-      ciphertext: chunkedSource(truncated, 12345),
-      hashes,
-      keys: { recipientSecretKey: priv },
-    });
-    await expect(collect(out)).rejects.toMatchObject({ code: 'TAMPERED_CIPHERTEXT' });
-    expect(await outcome).toEqual({ matched: false, reason: 'TAMPERED_CIPHERTEXT' });
+  it('a key that opens no slot: WRONG_RECIPIENT_KEY before any plaintext', async () => {
+    const ending = await drain(
+      open({ keys: { recipientSecretKey: new Uint8Array(32).fill(0x66) } }),
+    );
+    expect(ending.error).toBeInstanceOf(SealedStreamError);
+    expect(ending.error).toMatchObject({ reason: 'WRONG_RECIPIENT_KEY' });
+    expect(ending.released.length).toBe(0);
   });
 
-  it('a wrong recipient key resolves WRONG_RECIPIENT_KEY and yields no plaintext', async () => {
-    const wrongPriv = new Uint8Array(32).fill(0x66);
-    const { outcome, plaintext: out } = unwrapStream({
-      envelope: sealed.envelope,
-      ciphertext: chunkedSource(sealed.ciphertext, 0),
-      hashes,
-      keys: { recipientSecretKey: wrongPriv },
+  it('an altered slots_mac: TAMPERED_HEADER before any plaintext', async () => {
+    const slotsMac = Uint8Array.from(sealed.envelope.slots_mac);
+    slotsMac[0]! ^= 0x01;
+    const ending = await drain(open({ envelope: { ...sealed.envelope, slots_mac: slotsMac } }));
+    expect(ending.error).toBeInstanceOf(SealedStreamError);
+    expect(ending.error).toMatchObject({ reason: 'TAMPERED_HEADER' });
+    expect(ending.released.length).toBe(0);
+  });
+
+  it('a mistake in the envelope throws its typed error from the call, not from the stream', () => {
+    expect(() =>
+      unwrapStream({
+        envelope: { ...sealed.envelope, nonce: new Uint8Array(23) },
+        ciphertext: chunkedSource(sealed.ciphertext, 0),
+        hashes,
+        keys: { recipientSecretKey: priv },
+      }),
+    ).toThrow(expect.objectContaining({ code: 'NONCE_LENGTH_MISMATCH' }));
+  });
+
+  it('a failing source ends the stream with the error of the source', async () => {
+    const failure = new Error('connection reset');
+    async function* failing(): AsyncGenerator<Uint8Array> {
+      yield sealed.ciphertext.subarray(0, SEALED_CHUNK_SIZE + 10);
+      throw failure;
+    }
+    const ending = await drain(open({ ciphertext: failing() }));
+    expect(ending.error).toBe(failure);
+  });
+});
+
+// A sender can seal one content and name another in the record: the envelope
+// and every chunk authenticate, and only the comparison with `hashes` tells.
+// Sealing refuses to produce such an item, so it is assembled here from an
+// honest seal of other content under the same claim.
+describe('a plaintext that is not the one the hashes name', () => {
+  const priv = new Uint8Array(32).fill(0x58);
+  const recipientPublicKeys = [x25519PublicKey({ secretKey: priv })];
+  const claimed = patterned(CHUNK_SIZE + 100);
+  const actual = Uint8Array.from(claimed, (b, i) => (i === CHUNK_SIZE + 50 ? b ^ 0xff : b));
+  // The claim names `claimed`; what gets sealed is `actual`.
+  const falseClaim: ItemHashes = { 'sha2-256': sha256(claimed) };
+  const fixed = {
+    cek: new Uint8Array(32).fill(0x21),
+    nonce: new Uint8Array(24).fill(0x22),
+    ephemeralSecrets: [new Uint8Array(32).fill(0x23)],
+  };
+
+  it('is refused when sealing, buffered: nothing is returned', () => {
+    expect(() =>
+      eciesSealedPoeWrap({
+        plaintext: actual,
+        hashes: falseClaim,
+        recipientPublicKeys,
+        kem: 'x25519',
+      }),
+    ).toThrow(expect.objectContaining({ code: 'CONTENT_HASH_MISMATCH' }));
+  });
+
+  it('is refused when sealing a stream: the last chunk never comes out', async () => {
+    const { ciphertext } = await sealStream({
+      plaintext: chunkedSource(actual, 777),
+      hashes: falseClaim,
+      recipientPublicKeys,
+      kem: 'x25519',
     });
-    const recovered = await collect(out);
-    expect(recovered.length).toBe(0);
-    expect(await outcome).toEqual({ matched: false, reason: 'WRONG_RECIPIENT_KEY' });
+    const ending = await drain(ciphertext);
+    expect(ending.error).toBeInstanceOf(EciesSealedPoeError);
+    expect(ending.error).toMatchObject({ code: 'CONTENT_HASH_MISMATCH' });
+    // One full sealed chunk went out; the chunk that would end the stream did not.
+    expect(ending.released.length).toBe(SEALED_CHUNK_SIZE);
+  });
+
+  // What a dishonest sender would publish next to the false claim: an envelope
+  // whose slots_mac covers the claim, and a body that holds the other content.
+  const forged = (() => {
+    const honest = eciesSealedPoeWrapDeterministic({
+      plaintext: claimed,
+      hashes: falseClaim,
+      recipientPublicKeys,
+      kem: 'x25519',
+      ...fixed,
+    });
+    const other = eciesSealedPoeWrapDeterministic({
+      plaintext: actual,
+      hashes: { 'sha2-256': sha256(actual) },
+      recipientPublicKeys,
+      kem: 'x25519',
+      ...fixed,
+    });
+    // Same key and nonce, so the body of `other` opens under the envelope of
+    // `honest`, whose slots_mac covers the false claim.
+    return { envelope: honest.envelope, ciphertext: other.ciphertext };
+  })();
+
+  it('is not handed out by the buffered open: CONTENT_HASH_MISMATCH, no plaintext', () => {
+    const result = eciesSealedPoeUnwrap({
+      envelope: forged.envelope,
+      ciphertext: forged.ciphertext,
+      hashes: falseClaim,
+      recipientSecretKey: priv,
+    });
+    expect(result).toEqual({ matched: false, reason: 'CONTENT_HASH_MISMATCH' });
+  });
+
+  it('ends the stream with CONTENT_HASH_MISMATCH before its last chunk', async () => {
+    const ending = await drain(
+      unwrapStream({
+        envelope: forged.envelope,
+        ciphertext: chunkedSource(forged.ciphertext, 4096),
+        hashes: falseClaim,
+        keys: { recipientSecretKey: priv },
+      }).plaintext,
+    );
+    expect(ending.error).toBeInstanceOf(SealedStreamError);
+    expect(ending.error).toMatchObject({ reason: 'CONTENT_HASH_MISMATCH' });
+    expect(ending.released.length).toBe(CHUNK_SIZE);
   });
 });
 
@@ -395,28 +552,26 @@ describe('unwrapStream — accepts the single / multi / bundle key forms', () =>
   const recipientPublicKeys = [x25519PublicKey({ secretKey: priv })];
   const plaintext = patterned(200);
   const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
-  const sealed = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, skipShuffle: true });
+  const sealed = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, kem: 'x25519' });
 
   it('the flat multi-priv chain recovers the plaintext', async () => {
-    const { outcome, plaintext: out } = unwrapStream({
+    const { plaintext: out } = unwrapStream({
       envelope: sealed.envelope,
       ciphertext: chunkedSource(sealed.ciphertext, 0),
       hashes,
       keys: { recipientSecretKeys: [priv] },
     });
     expect(bytesToHex(await collect(out))).toBe(bytesToHex(plaintext));
-    expect(await outcome).toEqual({ matched: true });
   });
 
   it('the recipient key bundle (X25519 list) recovers the plaintext', async () => {
-    const { outcome, plaintext: out } = unwrapStream({
+    const { plaintext: out } = unwrapStream({
       envelope: sealed.envelope,
       ciphertext: chunkedSource(sealed.ciphertext, 0),
       hashes,
       keys: { recipientKeyBundle: { x25519PrivateKeys: [priv], mlkem768x25519SecretSeeds: [] } },
     });
     expect(bytesToHex(await collect(out))).toBe(bytesToHex(plaintext));
-    expect(await outcome).toEqual({ matched: true });
   });
 });
 
@@ -434,6 +589,7 @@ describe('sealStream / unwrapStream — AbortSignal', () => {
         recipientPublicKeys: [x25519PublicKey({ secretKey: new Uint8Array(32).fill(0x01) })],
         hashes: { 'sha2-256': sha256(patterned(10)) },
         signal: controller.signal,
+        kem: 'x25519',
       }),
     ).rejects.toThrow();
   });
@@ -447,11 +603,58 @@ describe('sealStream / unwrapStream — AbortSignal', () => {
       recipientPublicKeys,
       hashes: { 'sha2-256': sha256(plaintext) },
       signal: controller.signal,
+      kem: 'x25519',
     });
     const iter = ciphertext[Symbol.asyncIterator]();
     // First chunk drains fine; then abort and the next pull rejects.
     await iter.next();
     controller.abort();
     await expect(iter.next()).rejects.toThrow();
+  });
+
+  it('an abort holds even when one read of the source fills several chunks', async () => {
+    const secretKey = new Uint8Array(32).fill(0x02);
+    const plaintext = patterned(CHUNK_SIZE + 1);
+    const hashes = { 'sha2-256': sha256(plaintext) };
+    const recipientPublicKeys = [x25519PublicKey({ secretKey })];
+    const { envelope, ciphertext } = eciesSealedPoeWrap({
+      plaintext,
+      recipientPublicKeys,
+      hashes,
+      kem: 'x25519',
+    });
+
+    async function abortedAfterFirstChunk(
+      open: (signal: AbortSignal) => Promise<AsyncIterable<Uint8Array>>,
+    ): Promise<void> {
+      const controller = new AbortController();
+      const iter = (await open(controller.signal))[Symbol.asyncIterator]();
+      expect((await iter.next()).done).toBe(false);
+      controller.abort();
+      await expect(iter.next()).rejects.toBe(controller.signal.reason);
+    }
+
+    await abortedAfterFirstChunk(
+      async (signal) =>
+        (
+          await sealStream({
+            plaintext: chunkedSource(plaintext, plaintext.length),
+            recipientPublicKeys,
+            hashes,
+            signal,
+            kem: 'x25519',
+          })
+        ).ciphertext,
+    );
+    await abortedAfterFirstChunk(
+      async (signal) =>
+        unwrapStream({
+          envelope,
+          ciphertext: chunkedSource(ciphertext, ciphertext.length),
+          hashes,
+          keys: { recipientSecretKeys: [secretKey] },
+          signal,
+        }).plaintext,
+    );
   });
 });

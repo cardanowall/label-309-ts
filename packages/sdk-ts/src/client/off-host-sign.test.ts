@@ -9,6 +9,8 @@
 //    the SDK package tree stays free of any application-layer dependency).
 // 3. Input-validation boundary raises `OffHostSignError` with `code`
 //    discriminator for 31-byte pubkey / 63-byte signature.
+// 4. A signature that does not verify for the record and the key is refused
+//    at assembly, in both the direct and the hashed mode.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,7 +29,13 @@ import { describe, expect, it } from 'vitest';
 import { IssueSink } from '../verifier/issues';
 import { verifyRecordSignatures } from '../verifier/signatures';
 
-import { OffHostSignError, assembleCoseSign1, prepareSigStructure } from './off-host-sign';
+import {
+  OffHostSignError,
+  assembleCoseSign1,
+  assembleCoseSign1Hashed,
+  prepareSigStructure,
+  prepareSigStructureHashed,
+} from './off-host-sign';
 
 interface CardanoPoeBuildVector {
   name: string;
@@ -169,6 +177,118 @@ describe('off-host-sign — input validation', () => {
       expect(e).toBeInstanceOf(Error);
       expect((e as OffHostSignError).code).toBe('INVALID_PUBKEY_LENGTH');
       expect((e as OffHostSignError).name).toBe('OffHostSignError');
+    }
+  });
+});
+
+describe('off-host-sign — the signature must verify before a sigs[] entry is built', () => {
+  const vector = corpus.cardano_poe_vectors[0]!;
+  const record = decodeCanonicalCbor(hexToBytes(vector.record_body_cbor_hex)) as PoeRecord;
+  const seed = hexToBytes(vector.signer_secret_key_hex);
+  const signerPubkey = hexToBytes(vector.signer_public_key_hex);
+  const otherSeed = new Uint8Array(32).fill(0x5c);
+
+  const refusal = expect.objectContaining({ name: 'OffHostSignError', code: 'SIGNATURE_INVALID' });
+
+  it('accepts the signature made over the bytes it handed out', () => {
+    const { sigStructureBytes } = prepareSigStructure({ record, signerPubkey });
+    const signature = signEd25519({ seed, message: sigStructureBytes });
+    expect(() => assembleCoseSign1({ record, signerPubkey, signature })).not.toThrow();
+  });
+
+  it('refuses a signature by another key', () => {
+    const { sigStructureBytes } = prepareSigStructure({ record, signerPubkey });
+    const signature = signEd25519({ seed: otherSeed, message: sigStructureBytes });
+    expect(() => assembleCoseSign1({ record, signerPubkey, signature })).toThrowError(refusal);
+  });
+
+  it('refuses a signature over another record', () => {
+    const otherRecord = decodeCanonicalCbor(
+      hexToBytes(corpus.cardano_poe_vectors[1]!.record_body_cbor_hex),
+    ) as PoeRecord;
+    const { sigStructureBytes } = prepareSigStructure({ record: otherRecord, signerPubkey });
+    const signature = signEd25519({ seed, message: sigStructureBytes });
+    expect(() => assembleCoseSign1({ record, signerPubkey, signature })).toThrowError(refusal);
+  });
+
+  it('refuses a signature with one bit flipped, and 64 bytes that are no signature at all', () => {
+    const { sigStructureBytes } = prepareSigStructure({ record, signerPubkey });
+    const flipped = signEd25519({ seed, message: sigStructureBytes });
+    flipped[10] = flipped[10]! ^ 0x01;
+    expect(() => assembleCoseSign1({ record, signerPubkey, signature: flipped })).toThrowError(
+      refusal,
+    );
+    expect(() =>
+      assembleCoseSign1({ record, signerPubkey, signature: new Uint8Array(64) }),
+    ).toThrowError(refusal);
+  });
+
+  it('keeps the two modes apart: each accepts only a signature over its own bytes', () => {
+    const direct = signEd25519({
+      seed,
+      message: prepareSigStructure({ record, signerPubkey }).sigStructureBytes,
+    });
+    const hashed = signEd25519({
+      seed,
+      message: prepareSigStructureHashed({ record, signerPubkey }).sigStructureBytes,
+    });
+
+    expect(() =>
+      assembleCoseSign1Hashed({ record, signerPubkey, signature: hashed }),
+    ).not.toThrow();
+    expect(() => assembleCoseSign1Hashed({ record, signerPubkey, signature: direct })).toThrowError(
+      refusal,
+    );
+    expect(() => assembleCoseSign1({ record, signerPubkey, signature: hashed })).toThrowError(
+      refusal,
+    );
+  });
+});
+
+describe('off-host-sign: a record with a critical extension', () => {
+  const seed = new Uint8Array(32).fill(0x61);
+  const signerPubkey = getPublicKeyEd25519({ seed });
+  const record = {
+    v: 1,
+    items: [{ hashes: { 'sha2-256': new Uint8Array(32).fill(0x11) } }],
+    crit: ['x-note'],
+    'x-note': 'read me first',
+  } as unknown as PoeRecord;
+  const supportedCriticalExtensions = new Set(['x-note']);
+
+  const refusal = expect.objectContaining({
+    name: 'InvalidRecordError',
+    issues: [expect.objectContaining({ code: 'EXTENSION_UNSUPPORTED_CRITICAL' })],
+  });
+
+  it('is not signed by a signer that does not name the extension, in either mode', () => {
+    const signature = new Uint8Array(64);
+    expect(() => prepareSigStructure({ record, signerPubkey })).toThrowError(refusal);
+    expect(() => prepareSigStructureHashed({ record, signerPubkey })).toThrowError(refusal);
+    expect(() => assembleCoseSign1({ record, signerPubkey, signature })).toThrowError(refusal);
+    expect(() => assembleCoseSign1Hashed({ record, signerPubkey, signature })).toThrowError(
+      refusal,
+    );
+    const other = new Set(['x-other']);
+    expect(() =>
+      prepareSigStructure({ record, signerPubkey, supportedCriticalExtensions: other }),
+    ).toThrowError(refusal);
+  });
+
+  it('is signed by a signer that names it, and the signature verifies', () => {
+    const args = { record, signerPubkey, supportedCriticalExtensions };
+    for (const [prepare, assemble] of [
+      [prepareSigStructure, assembleCoseSign1],
+      [prepareSigStructureHashed, assembleCoseSign1Hashed],
+    ] as const) {
+      const signature = signEd25519({ seed, message: prepare(args).sigStructureBytes });
+      const { sigEntry } = assemble({ ...args, signature });
+      const verdicts = verifyRecordSignatures({
+        record: { ...record, sigs: [sigEntry] },
+        cardanoNetwork: 'mainnet',
+        issues: new IssueSink(),
+      });
+      expect(verdicts.map((v) => v.verdict)).toEqual(['valid']);
     }
   });
 });

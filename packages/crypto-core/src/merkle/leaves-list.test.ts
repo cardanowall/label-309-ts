@@ -189,6 +189,17 @@ describe('encodeLeavesList — input validation', () => {
     );
   });
 
+  it('reports a leaf_alg no decoder would read back under the same code', () => {
+    const leaf = leafD(0);
+    expect(() =>
+      encodeLeavesList({
+        root: merkleSha2256Root([leaf]),
+        leaves: [leaf],
+        leafAlg: '\uFEFFsha2-256',
+      }),
+    ).toThrowError(expect.objectContaining({ code: 'SCHEMA_MERKLE_LEAVES_MALFORMED' }) as Error);
+  });
+
   it('rejects non-string leaf_alg', () => {
     const leaves = [leafD(0)];
     const root = merkleSha2256Root(leaves);
@@ -203,6 +214,27 @@ describe('decodeLeavesList — schema rejection', () => {
   function encodeMap(map: Record<string, unknown>): Uint8Array {
     return encodeCanonicalCbor(map as never);
   }
+
+  it('refuses more values than a leaves list of its size can hold, before decoding them', () => {
+    const codeOf = (values: number): string => {
+      const bytes = encodeMap({ format: 'another', leaves: new Array(values).fill(null) });
+      try {
+        decodeLeavesList(bytes);
+      } catch (err) {
+        return (err as MerkleLeavesListError).code;
+      }
+      return 'accepted';
+    };
+    // The format is read only from a document that was decoded.
+    expect(codeOf(60_000)).toBe('SCHEMA_MERKLE_LEAVES_FORMAT_UNSUPPORTED');
+    expect(codeOf(100_000)).toBe('SCHEMA_MERKLE_LEAVES_MALFORMED');
+  });
+
+  it('reads a list of several thousand leaves', () => {
+    const leaves = Array.from({ length: 5_000 }, (_, i) => leafD(i));
+    const root = merkleSha2256Root(leaves);
+    expect(decodeLeavesList(encodeLeavesList({ leaves, root })).leaves).toEqual(leaves);
+  });
 
   it('rejects unknown format with SCHEMA_MERKLE_LEAVES_FORMAT_UNSUPPORTED', () => {
     const leaves = [leafD(0)];

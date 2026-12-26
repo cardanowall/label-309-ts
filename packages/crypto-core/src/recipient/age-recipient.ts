@@ -14,6 +14,8 @@
 // can RECEIVE hybrid sealed records even when it publishes via the classical
 // X25519 path.
 
+import { trimWhiteSpace } from '../unicode/white-space';
+
 import { bech32DecodeNoLimit, bech32EncodeNoLimit } from './bech32';
 
 const X25519_HRP = 'age';
@@ -47,14 +49,15 @@ export function encodeAgeXWingRecipient(publicKey: Uint8Array): string {
 // on the bech32 HRP. The inverse of `encodeAgeX25519Recipient` /
 // `encodeAgeXWingRecipient`: a sender can take a recipient string a peer shared
 // and recover the exact public key (and which KEM it belongs to) needed to seal
-// a record to them. Surrounding whitespace is tolerated so pasted strings parse.
+// a record to them. Surrounding white space is tolerated so pasted strings parse;
+// a byte order mark is not white space and is refused like any foreign character.
 // Throws on an unknown HRP, a bad checksum, or a key length that does not match
 // the HRP's KEM.
 export function parseAgeRecipient(recipient: string): ParsedAgeRecipient {
   if (typeof recipient !== 'string') {
     throw new Error('parseAgeRecipient: recipient must be a string');
   }
-  const { hrp, bytes } = bech32DecodeNoLimit(recipient.trim());
+  const { hrp, bytes } = bech32DecodeNoLimit(trimWhiteSpace(recipient));
   if (hrp === X25519_HRP) {
     if (bytes.length !== X25519_PUBLIC_KEY_BYTES) {
       throw new Error('parseAgeRecipient: age recipient must carry a 32-byte X25519 key');

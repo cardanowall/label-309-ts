@@ -1,8 +1,10 @@
+import { decodeCborAnyEncoding } from '../cbor/any-encoding';
 import {
   decodeCanonicalCbor,
   encodeCanonicalCbor,
   type CanonicalCborValue,
 } from '../cbor/canonical';
+import { decodedMapEntries } from '../cbor/decoded-map';
 import { CanonicalCborError } from '../cbor/errors';
 import { blake2b224 } from '../hash/blake2b-256';
 import { signEd25519, verifyEd25519 } from '../sig/ed25519';
@@ -10,7 +12,8 @@ import { compareCt } from '../util/compare-ct';
 
 import { CoseVerifyError, type CoseVerifyResult } from './errors';
 
-export type CoseHeader = Map<number | string, unknown>;
+/** A COSE header map. A label beyond 2^53 - 1 is a `bigint`. */
+export type CoseHeader = Map<number | bigint | string, unknown>;
 
 // Label 309 v1 domain separator embedded as a prefix on `Sig_structure[3]`
 // (`to_sign`). The separator is
@@ -73,14 +76,20 @@ export interface BuildLabel309SigStructureArgs {
   readonly bodyProtectedBytes: Uint8Array;
   // Canonical CBOR of the record body with `sigs` removed.
   readonly recordBodyCbor: Uint8Array;
+  // The CIP-8 hashed form, announced by `"hashed": true` in the unprotected
+  // header: the payload of the structure is the 28-byte digest of `to_sign`.
+  readonly hashed?: boolean;
 }
 
 // Label 309 v1 specialisation of `Sig_structure` (RFC 9052 §4.4 base structure):
 //   to_sign       = utf8("cardano-poe-record-sig-v1") || canonical_cbor(record_body_minus_sigs)
-//   Sig_structure = [ "Signature1", body_protected, h'' (empty), to_sign ]
+//   Sig_structure = [ "Signature1", body_protected, h'' (empty), payload ]
+//   payload       = to_sign, or Blake2b-224(to_sign) in the hashed form
 // Always forces `external_aad = h''` (empty bstr) — the CIP-30 wallet path
 // cannot carry a non-empty `external_aad`, so the domain separator lives in
-// `Sig_structure[3]` rather than `Sig_structure[2]`.
+// `Sig_structure[3]` rather than `Sig_structure[2]`. Signing and verifying
+// both build the structure here, so a signature made for one form of the
+// header is checked under the same form.
 export function buildLabel309SigStructure(args: BuildLabel309SigStructureArgs): Uint8Array {
   const toSign = new Uint8Array(
     CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES.length + args.recordBodyCbor.length,
@@ -91,8 +100,21 @@ export function buildLabel309SigStructure(args: BuildLabel309SigStructureArgs): 
     context: 'Signature1',
     bodyProtectedBytes: args.bodyProtectedBytes,
     externalAad: EMPTY_BYTES,
-    payload: toSign,
+    payload: args.hashed === true ? blake2b224(toSign) : toSign,
   });
+}
+
+// Whether a COSE_Sign1 announces the hashed form: the text key `"hashed"` with
+// the boolean `true` in its unprotected header. Anything else is the plain form.
+function announcesHashedForm(unprotectedHeader: CoseHeader): boolean {
+  return unprotectedHeader.get('hashed') === true;
+}
+
+// The protected header as `COSE_Sign1[0]` carries it: an empty one is the
+// zero-length byte string (RFC 9052 §3).
+function encodeProtectedHeader(header: CoseHeader): Uint8Array {
+  const entries = asCoseHeader(header, 'protected');
+  return entries.size === 0 ? EMPTY_BYTES : encodeCanonicalCbor(entries as CanonicalCborValue);
 }
 
 export interface EncodeCoseSign1Args {
@@ -103,26 +125,70 @@ export interface EncodeCoseSign1Args {
 }
 
 export function encodeCoseSign1(args: EncodeCoseSign1Args): Uint8Array {
-  const protectedBytes =
-    args.protectedHeader.size === 0
-      ? EMPTY_BYTES
-      : encodeCanonicalCbor(args.protectedHeader as CanonicalCborValue);
+  asCoseHeader(args.unprotectedHeader, 'unprotected');
   return encodeCanonicalCbor([
-    protectedBytes,
+    encodeProtectedHeader(args.protectedHeader),
     args.unprotectedHeader as CanonicalCborValue,
     args.payload,
     args.signature,
   ] as readonly CanonicalCborValue[]);
 }
 
-// cbor2's decoder returns Map for integer-keyed maps but plain Object for empty
-// or string-keyed maps; normalise both representations to Map.
-function asCoseHeader(value: unknown): CoseHeader | null {
-  if (value instanceof Map) return value as CoseHeader;
-  if (value !== null && typeof value === 'object' && (value as object).constructor === Object) {
-    return new Map(Object.entries(value as Record<string, unknown>));
+/**
+ * The same signature with its payload field set to `null`.
+ *
+ * A CIP-30 `signData` result carries the signed bytes in the payload field; a
+ * record signature must not. Every other field is kept as the wallet encoded it:
+ * the signature covers the protected header byte for byte, so a header written
+ * again from its decoded map would no longer verify.
+ */
+export function detachCoseSign1(bytes: Uint8Array): Uint8Array {
+  const decoded = decodeCoseSign1(bytes);
+  return encodeCanonicalCbor([
+    decoded.protectedBytes,
+    decoded.unprotectedHeader as CanonicalCborValue,
+    null,
+    decoded.signature,
+  ] as readonly CanonicalCborValue[]);
+}
+
+// RFC 9052 §3: a header is a map, and a label is an integer or a text string.
+function asCoseHeader(value: unknown, which: 'protected' | 'unprotected'): CoseHeader {
+  const entries = decodedMapEntries(value);
+  if (entries === null) {
+    throw new CoseVerifyError('MALFORMED_SIG_COSE', `${which} header must be a map`);
   }
-  return null;
+  for (const label of entries.keys()) {
+    if (typeof label !== 'number' && typeof label !== 'bigint' && typeof label !== 'string') {
+      throw new CoseVerifyError(
+        'MALFORMED_SIG_COSE',
+        `a ${which} header label must be an integer or a text string`,
+      );
+    }
+  }
+  return entries as CoseHeader;
+}
+
+// The signature covers the protected header bytes exactly as published, so any
+// encoding of the map is read here; the caller keeps the bytes themselves.
+function decodeProtectedHeader(protectedBytes: Uint8Array): CoseHeader {
+  if (protectedBytes.length === 0) return new Map();
+  let decoded: unknown;
+  try {
+    decoded = decodeCborAnyEncoding(protectedBytes);
+  } catch (cause) {
+    throw new CoseVerifyError('MALFORMED_SIG_COSE', 'protected header decode failed', { cause });
+  }
+  const header = asCoseHeader(decoded, 'protected');
+  // An empty protected header is the zero-length byte string (0x40), not a byte
+  // string holding an empty map (0x41 0xA0).
+  if (header.size === 0) {
+    throw new CoseVerifyError(
+      'MALFORMED_SIG_COSE',
+      'empty protected header must encode as 0x40 (zero-length bstr), not as an empty map',
+    );
+  }
+  return header;
 }
 
 export function decodeCoseSign1(bytes: Uint8Array): CoseSign1Decoded {
@@ -139,43 +205,15 @@ export function decodeCoseSign1(bytes: Uint8Array): CoseSign1Decoded {
   if (!(protectedBytesRaw instanceof Uint8Array)) {
     throw new CoseVerifyError('MALFORMED_SIG_COSE', 'protected_bytes must be bytes');
   }
-  const unprotectedHeader = asCoseHeader(unprotectedRaw);
-  if (unprotectedHeader === null) {
-    throw new CoseVerifyError('MALFORMED_SIG_COSE', 'unprotected header must be map');
-  }
+  const unprotectedHeader = asCoseHeader(unprotectedRaw, 'unprotected');
   if (payloadRaw !== null && !(payloadRaw instanceof Uint8Array)) {
     throw new CoseVerifyError('MALFORMED_SIG_COSE', 'payload must be bytes or null');
   }
   if (!(signatureRaw instanceof Uint8Array) || signatureRaw.length !== 64) {
     throw new CoseVerifyError('MALFORMED_SIG_COSE', 'signature must be 64 bytes');
   }
-  let protectedHeader: CoseHeader;
-  if (protectedBytesRaw.length === 0) {
-    protectedHeader = new Map();
-  } else {
-    let decodedProtected: unknown;
-    try {
-      decodedProtected = decodeCanonicalCbor(protectedBytesRaw);
-    } catch (cause) {
-      throw new CoseVerifyError('MALFORMED_SIG_COSE', 'protected header decode failed', { cause });
-    }
-    const ph = asCoseHeader(decodedProtected);
-    if (ph === null) {
-      throw new CoseVerifyError('MALFORMED_SIG_COSE', 'protected header must decode to map');
-    }
-    // Empty protected header MUST encode as the single byte 0x40 (zero-length bstr),
-    // not 0x41 0xA0 (a 1-byte bstr containing an empty CBOR map). RFC 9052 §3 +
-    // Label 309 canonical-CBOR mandate.
-    if (ph.size === 0) {
-      throw new CoseVerifyError(
-        'MALFORMED_SIG_COSE',
-        'empty protected header must encode as 0x40 (zero-length bstr), not as an empty map',
-      );
-    }
-    protectedHeader = ph;
-  }
   return {
-    protectedHeader,
+    protectedHeader: decodeProtectedHeader(protectedBytesRaw),
     protectedBytes: protectedBytesRaw,
     unprotectedHeader,
     payload: payloadRaw,
@@ -214,7 +252,9 @@ export interface CoseSign1Label309BuildArgs {
 
 // Label 309 v1 record-signature builder:
 //   1. compute `to_sign = utf8("cardano-poe-record-sig-v1") || recordBodyCbor`
-//   2. Sig_structure = [ "Signature1", bodyProtected, h'', to_sign ]
+//   2. Sig_structure = [ "Signature1", bodyProtected, h'', to_sign ], with
+//      Blake2b-224(to_sign) in place of to_sign when the unprotected header
+//      carries `"hashed": true`
 //   3. Ed25519-sign Sig_structure (via seed OR injected closure)
 //   4. emit COSE_Sign1 with payload = CBOR null (detached signature, mandatory)
 export function coseSign1Label309Build(args: CoseSign1Label309BuildArgs): Uint8Array {
@@ -230,13 +270,12 @@ export function coseSign1Label309Build(args: CoseSign1Label309BuildArgs): Uint8A
       'coseSign1Label309Build accepts signerSecretKey XOR signer (not both)',
     );
   }
-  const protectedBytes =
-    args.protectedHeader.size === 0
-      ? EMPTY_BYTES
-      : encodeCanonicalCbor(args.protectedHeader as CanonicalCborValue);
+  // Checked before the signer runs, which may ask a person to approve.
+  const unprotectedHeader = asCoseHeader(args.unprotectedHeader, 'unprotected');
   const sigStructureBytes = buildLabel309SigStructure({
-    bodyProtectedBytes: protectedBytes,
+    bodyProtectedBytes: encodeProtectedHeader(args.protectedHeader),
     recordBodyCbor: args.recordBodyCbor,
+    hashed: announcesHashedForm(unprotectedHeader),
   });
   let signature: Uint8Array;
   if (args.signer !== undefined) {
@@ -252,7 +291,7 @@ export function coseSign1Label309Build(args: CoseSign1Label309BuildArgs): Uint8A
   }
   return encodeCoseSign1({
     protectedHeader: args.protectedHeader,
-    unprotectedHeader: args.unprotectedHeader,
+    unprotectedHeader,
     payload: null,
     signature,
   });
@@ -275,7 +314,8 @@ export interface CoseSign1Label309VerifyArgs {
 //   - Reject COSE_Sign1[2] != CBOR null (attached payload — including h'') as
 //     MALFORMED_SIG_COSE_SIGN1
 //   - Recompute to_sign = utf8("cardano-poe-record-sig-v1") || detachedRecordBodyCbor
-//   - Sig_structure = [ "Signature1", protectedBytes, h'', to_sign ]
+//   - Sig_structure = [ "Signature1", protectedBytes, h'', to_sign ], or its
+//     hashed form when the unprotected header announces it
 //   - Strict Ed25519 verify (RFC 8032 §5.1.7 — `zip215: false` per ed25519.ts)
 //
 // The verifier does NOT accept an `externalAad` argument: Label 309 v1 pins
@@ -345,34 +385,14 @@ export function coseSign1Label309Verify(args: CoseSign1Label309VerifyArgs): Cose
       error: { code: 'KID_UNRESOLVED', message: 'errors.cose.kid_mismatch' },
     };
   }
-  // CIP-8 `hashed = true` mode (the wallet-signed path-2 variant). The unprotected
-  // header carries the literal text key `"hashed"` with boolean value `true`
-  // (text-keyed CBOR maps decode to `Map<string, unknown>` via cbor2). When
-  // set, both producer and verifier build `Sig_structure[3] = Blake2b-224(to_sign)`
-  // (28-byte digest of the FULL `to_sign` payload including the 25-byte
-  // domain prefix). When absent or false, the standard non-hashed path
-  // applies unchanged.
-  const hashedFlag = decoded.unprotectedHeader.get('hashed');
-  let sigStructureBytes: Uint8Array;
-  if (hashedFlag === true) {
-    const toSign = new Uint8Array(
-      CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES.length + args.detachedRecordBodyCbor.length,
-    );
-    toSign.set(CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES, 0);
-    toSign.set(args.detachedRecordBodyCbor, CARDANO_POE_SIG_DOMAIN_PREFIX_BYTES.length);
-    const hashedPayload = blake2b224(toSign);
-    sigStructureBytes = buildSigStructure({
-      context: 'Signature1',
-      bodyProtectedBytes: decoded.protectedBytes,
-      externalAad: EMPTY_BYTES,
-      payload: hashedPayload,
-    });
-  } else {
-    sigStructureBytes = buildLabel309SigStructure({
-      bodyProtectedBytes: decoded.protectedBytes,
-      recordBodyCbor: args.detachedRecordBodyCbor,
-    });
-  }
+  // CIP-8 `hashed = true` mode (the wallet-signed path-2 variant): the
+  // signature is over the structure whose payload is the 28-byte digest of the
+  // full `to_sign`, domain prefix included.
+  const sigStructureBytes = buildLabel309SigStructure({
+    bodyProtectedBytes: decoded.protectedBytes,
+    recordBodyCbor: args.detachedRecordBodyCbor,
+    hashed: announcesHashedForm(decoded.unprotectedHeader),
+  });
   const valid = verifyEd25519({
     publicKey: signerKey,
     message: sigStructureBytes,

@@ -5,15 +5,12 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { encodeCanonicalCbor, type CanonicalCborValue } from '@cardanowall/crypto-core/cbor';
 import { eciesSealedPoeWrap } from '@cardanowall/crypto-core/sealed-poe';
-import { merkleSha2256Root, MERKLE_ALG_ID } from '@cardanowall/crypto-core/hash';
+import { merkleSha2256Root, MERKLE_ALG_ID, sha256 } from '@cardanowall/crypto-core/hash';
 import { mlkem768x25519Keygen, x25519PublicKey } from '@cardanowall/crypto-core/kem';
 import { getPublicKeyEd25519, signEd25519 } from '@cardanowall/crypto-core/sig';
-import {
-  encodePoeRecord,
-  type EncryptionEnvelope,
-  type PoeRecord,
-} from '@cardanowall/poe-standard';
+import type { EncryptionEnvelope, PoeRecord } from '@cardanowall/poe-standard';
 
 import { assembleCoseSign1, prepareSigStructure } from '../client/off-host-sign';
 import { estimateRecordBytes, MAX_RECORD_BYTES, type RecordShape } from './index';
@@ -26,6 +23,10 @@ function own(src: Uint8Array): Uint8Array<ArrayBuffer> {
   out.set(src);
   return out;
 }
+
+// A well-formed Arweave transaction URI, for the records that go through the
+// signing path, which refuses an invalid record.
+const VALID_URI = 'ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEFE';
 
 function digest(fill: number): Uint8Array<ArrayBuffer> {
   return own(new Uint8Array(32).fill(fill));
@@ -42,17 +43,28 @@ function signRecord(record: PoeRecord): PoeRecord {
 }
 
 /**
+ * The size of a record as the canonical encoder writes it. The records here
+ * are sized, not published: their digests and URIs are placeholders that the
+ * record encoder would refuse.
+ */
+function encodedLength(record: PoeRecord): number {
+  return encodeCanonicalCbor(record as unknown as CanonicalCborValue, { omitUndefined: true })
+    .length;
+}
+
+/**
  * Seal a plaintext to `recipients` and project the envelope into the record's
- * wire shape (mirrors the mapping the sealed publish helper performs).
+ * wire shape (mirrors the mapping the sealed publish helper performs). The
+ * size of an envelope does not depend on the hashes it is bound to.
  */
 function sealedEnvelope(
-  hashes: Record<string, Uint8Array>,
   recipients: Uint8Array[],
   kem: 'x25519' | 'mlkem768x25519',
 ): EncryptionEnvelope {
+  const plaintext = new TextEncoder().encode('estimate-bound plaintext');
   const sealed = eciesSealedPoeWrap({
-    plaintext: new TextEncoder().encode('estimate-bound plaintext'),
-    hashes,
+    plaintext,
+    hashes: { 'sha2-256': sha256(plaintext) },
     recipientPublicKeys: recipients,
     kem,
   });
@@ -86,7 +98,7 @@ function x25519Recipients(count: number): Uint8Array[] {
 
 /** The core property: the estimate is an upper bound on the real encoding. */
 function expectUpperBound(shape: RecordShape, record: PoeRecord): void {
-  const actual = encodePoeRecord(record).length;
+  const actual = encodedLength(record);
   const estimate = estimateRecordBytes(shape);
   expect(estimate).toBeGreaterThanOrEqual(actual);
 }
@@ -242,14 +254,14 @@ describe('estimateRecordBytes — upper bound against the real encoder', () => {
     };
     const record: PoeRecord = {
       v: 1,
-      items: [{ hashes, uris: [uri], enc: sealedEnvelope(hashes, recipients, 'x25519') }],
+      items: [{ hashes, uris: [uri], enc: sealedEnvelope(recipients, 'x25519') }],
     };
     expectUpperBound(shape, record);
   });
 
   it('bounds a sealed X-Wing signed record', () => {
     const recipients = xwingRecipients(3);
-    const uri = 'ar://xwing-ct';
+    const uri = VALID_URI;
     const hashes = { 'sha2-256': digest(0x09) };
     const shape: RecordShape = {
       items: [
@@ -263,7 +275,7 @@ describe('estimateRecordBytes — upper bound against the real encoder', () => {
     };
     const record: PoeRecord = signRecord({
       v: 1,
-      items: [{ hashes, uris: [uri], enc: sealedEnvelope(hashes, recipients, 'mlkem768x25519') }],
+      items: [{ hashes, uris: [uri], enc: sealedEnvelope(recipients, 'mlkem768x25519') }],
     });
     expectUpperBound(shape, record);
   });
@@ -315,7 +327,7 @@ describe('estimateRecordBytes — passphrase envelope bound against the real enc
         },
       ],
     });
-    const actual = encodePoeRecord(record).length;
+    const actual = encodedLength(record);
     const estimate = estimateRecordBytes(shape);
     expect(estimate).toBeGreaterThanOrEqual(actual);
     expect(estimate - actual).toBeLessThanOrEqual(64);
@@ -343,7 +355,7 @@ describe('estimateRecordBytes — passphrase envelope bound against the real enc
           },
         ],
       };
-      const actual = encodePoeRecord(record).length;
+      const actual = encodedLength(record);
       const estimate = estimateRecordBytes(shape);
       expect(estimate).toBeGreaterThanOrEqual(actual);
     }
@@ -392,7 +404,7 @@ describe('estimateRecordBytes — path-1 COSE_Sign1 constant', () => {
 describe('estimateRecordBytes — tightness near the ceiling', () => {
   it('over-charges a sealed X-Wing signed record by at most 64 bytes', () => {
     const recipients = xwingRecipients(3);
-    const uri = 'ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEF';
+    const uri = VALID_URI;
     const hashes = { 'sha2-256': digest(0x09) };
     const shape: RecordShape = {
       items: [
@@ -406,9 +418,9 @@ describe('estimateRecordBytes — tightness near the ceiling', () => {
     };
     const record = signRecord({
       v: 1,
-      items: [{ hashes, uris: [uri], enc: sealedEnvelope(hashes, recipients, 'mlkem768x25519') }],
+      items: [{ hashes, uris: [uri], enc: sealedEnvelope(recipients, 'mlkem768x25519') }],
     });
-    const actual = encodePoeRecord(record).length;
+    const actual = encodedLength(record);
     const estimate = estimateRecordBytes(shape);
     expect(estimate).toBeGreaterThanOrEqual(actual);
     // The exact-width estimator's only slack is the fixed margin + the
@@ -422,7 +434,7 @@ describe('estimateRecordBytes — tightness near the ceiling', () => {
     // estimate must stay at or under the ceiling, or a valid record would be
     // falsely rejected before a quote is even requested.
     const recipients = xwingRecipients(11);
-    const uri = 'ar://0123456789abcdefghijklmnopqrstuvwxyzABCDEF';
+    const uri = VALID_URI;
     const hashes = { 'sha2-256': digest(0x09) };
     const shape: RecordShape = {
       items: [
@@ -436,9 +448,9 @@ describe('estimateRecordBytes — tightness near the ceiling', () => {
     };
     const record = signRecord({
       v: 1,
-      items: [{ hashes, uris: [uri], enc: sealedEnvelope(hashes, recipients, 'mlkem768x25519') }],
+      items: [{ hashes, uris: [uri], enc: sealedEnvelope(recipients, 'mlkem768x25519') }],
     });
-    const actual = encodePoeRecord(record).length;
+    const actual = encodedLength(record);
     expect(actual).toBeLessThan(MAX_RECORD_BYTES);
     expect(actual).toBeGreaterThan(MAX_RECORD_BYTES - 1500);
     const estimate = estimateRecordBytes(shape);

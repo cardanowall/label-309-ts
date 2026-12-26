@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { dualHash, dualHashStream } from './dual-hash';
+import { createDualHasher, dualHash, dualHashStream } from './dual-hash';
 
 interface EquivalenceVector {
   name: string;
@@ -65,4 +65,26 @@ describe('dualHashStream — streaming parity with in-memory output', () => {
       expect(bytesToHex(streamed.blake2b256)).toBe(vector.expected_blake2b256_hex);
     });
   }
+});
+
+describe('createDualHasher: the digests of bytes fed piece by piece', () => {
+  for (const vector of corpus.vectors) {
+    it(`produces the expected digests for ${vector.name}, whatever the pieces`, async () => {
+      const input = hexToBytes(vector.input_hex);
+      for (const pieceSize of [1, 7, 64, Math.max(1, input.length)]) {
+        const hasher = await createDualHasher();
+        for (let off = 0; off < input.length; off += pieceSize) {
+          hasher.update(input.subarray(off, off + pieceSize));
+        }
+        const digests = hasher.digest();
+        expect(bytesToHex(digests.sha256)).toBe(vector.expected_sha256_hex);
+        expect(bytesToHex(digests.blake2b256)).toBe(vector.expected_blake2b256_hex);
+      }
+    });
+  }
+
+  it('gives the digests of the empty input when nothing was fed', async () => {
+    const digests = (await createDualHasher()).digest();
+    expect(digests).toEqual(dualHash(new Uint8Array(0)));
+  });
 });

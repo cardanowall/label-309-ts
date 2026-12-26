@@ -15,7 +15,7 @@ import { x25519PublicKey } from '../kem/x25519';
 
 import { eciesSealedPoeTrialDecrypt, eciesSealedPoeUnwrap } from './unwrap';
 import { eciesSealedPoeWrap, SEALED_POE_AEAD, type SealedEnvelope, type X25519Slot } from './wrap';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(here, '../../tests/fixtures/sealed-poe');
@@ -235,6 +235,7 @@ describe('eciesSealedPoeTrialDecrypt — forged slots_mac is not a match', () =>
       plaintext,
       hashes,
       recipientPublicKeys: [x25519PublicKey({ secretKey: recipientPriv })],
+      kem: 'x25519',
     });
     const tamperedMac = new Uint8Array(wrapped.envelope.slots_mac);
     tamperedMac[0] = (tamperedMac[0]! ^ 0xff) as number;

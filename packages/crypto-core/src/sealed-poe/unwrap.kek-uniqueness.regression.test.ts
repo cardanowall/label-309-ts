@@ -14,15 +14,11 @@ import { describe, expect, it } from 'vitest';
 import { mlkem768x25519Keygen } from '../kem/mlkem768x25519';
 import { x25519PublicKey } from '../kem/x25519';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { EciesSealedPoeError } from './errors';
 import { eciesSealedPoeTrialDecrypt, eciesSealedPoeUnwrap } from './unwrap';
-import {
-  eciesSealedPoeWrap,
-  type Mlkem768X25519Slot,
-  type SealedEnvelope,
-  type X25519Slot,
-} from './wrap';
-import type { ItemHashes } from './transcript';
+import { type Mlkem768X25519Slot, type SealedEnvelope, type X25519Slot } from './wrap';
+import type { ItemHashes } from './content-hashes';
 
 function fillBytes(b: number, n: number): Uint8Array {
   const out = new Uint8Array(n);
@@ -40,11 +36,14 @@ describe('sealed-poe unwrap — per-slot KEK uniqueness', () => {
     const recipientPub = x25519PublicKey({ secretKey: recipientPriv });
     const plaintext = new TextEncoder().encode('kek-reuse-x25519');
     const hashes = hashesOf(plaintext);
-    const out = eciesSealedPoeWrap({
+    const out = eciesSealedPoeWrapDeterministic({
       plaintext,
       hashes,
       recipientPublicKeys: [recipientPub, x25519PublicKey({ secretKey: fillBytes(0x40, 32) })],
-      skipShuffle: true,
+      cek: fillBytes(0xab, 32),
+      nonce: fillBytes(0xcd, 24),
+      ephemeralSecrets: [fillBytes(0x71, 32), fillBytes(0x72, 32)],
+      kem: 'x25519',
     });
     if (out.envelope.kem !== 'x25519') throw new Error('expected x25519 envelope');
     const slots = out.envelope.slots as ReadonlyArray<X25519Slot>;
@@ -80,13 +79,14 @@ describe('sealed-poe unwrap — per-slot KEK uniqueness', () => {
     const keyB = mlkem768x25519Keygen(fillBytes(0x22, 32));
     const plaintext = new TextEncoder().encode('kek-reuse-hybrid');
     const hashes = hashesOf(plaintext);
-    const out = eciesSealedPoeWrap({
+    const out = eciesSealedPoeWrapDeterministic({
       plaintext,
       hashes,
       recipientPublicKeys: [keyA.publicKey, keyB.publicKey],
       kem: 'mlkem768x25519',
-      eseeds: [fillBytes(0xe1, 64), fillBytes(0xe2, 64)],
-      skipShuffle: true,
+      cek: fillBytes(0xab, 32),
+      nonce: fillBytes(0xcd, 24),
+      ephemeralSecrets: [fillBytes(0xe1, 64), fillBytes(0xe2, 64)],
     });
     if (out.envelope.kem !== 'mlkem768x25519') throw new Error('expected hybrid envelope');
     const slots = out.envelope.slots as ReadonlyArray<Mlkem768X25519Slot>;
@@ -109,14 +109,17 @@ describe('sealed-poe unwrap — per-slot KEK uniqueness', () => {
     const recipientPriv = fillBytes(0x33, 32);
     const plaintext = new TextEncoder().encode('honest-distinct');
     const hashes = hashesOf(plaintext);
-    const out = eciesSealedPoeWrap({
+    const out = eciesSealedPoeWrapDeterministic({
       plaintext,
       hashes,
       recipientPublicKeys: [
         x25519PublicKey({ secretKey: recipientPriv }),
         x25519PublicKey({ secretKey: fillBytes(0x44, 32) }),
       ],
-      skipShuffle: true,
+      cek: fillBytes(0xab, 32),
+      nonce: fillBytes(0xcd, 24),
+      ephemeralSecrets: [fillBytes(0x71, 32), fillBytes(0x72, 32)],
+      kem: 'x25519',
     });
     const res = eciesSealedPoeUnwrap({
       envelope: out.envelope,

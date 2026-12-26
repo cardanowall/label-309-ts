@@ -19,6 +19,7 @@ interface NegativeVector {
   readonly name: string;
   readonly cbor_hex: string;
   readonly expected_error_codes: ReadonlyArray<string>;
+  readonly expected_info_codes?: ReadonlyArray<string>;
   readonly validator_options?: FixtureValidatorOptions;
   readonly note?: string;
 }
@@ -90,6 +91,10 @@ function replay(file: string): void {
           toValidatorOptions(vector.validator_options),
         );
         expect(result.valid).toBe(true);
+        if (!result.valid) return;
+        expect((result.info ?? []).map((issue) => issue.code).sort()).toEqual(
+          [...(vector.expected_info_codes ?? [])].sort(),
+        );
       });
       continue;
     }

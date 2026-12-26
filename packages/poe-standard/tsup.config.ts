@@ -14,7 +14,9 @@ export default defineConfig({
   platform: 'neutral',
   clean: true,
   sourcemap: true,
-  splitting: false,
+  // One chunk graph for all entries: a class imported through two entries is
+  // one object, so `instanceof` holds across them.
+  splitting: true,
   treeshake: true,
   dts: {
     compilerOptions: {
@@ -22,6 +24,7 @@ export default defineConfig({
     },
   },
   shims: false,
-  external: ['zod'],
-  noExternal: ['@cardanowall/crypto-core'],
+  // Dependencies stay imports: a copy of crypto-core inside this bundle would
+  // carry its own error classes, distinct from the ones the package exports.
+  external: ['zod', '@cardanowall/crypto-core'],
 });

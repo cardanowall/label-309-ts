@@ -2,30 +2,51 @@
 // status stream (`GET /poe/events/{poe_id}`) until a lifecycle target is
 // reached.
 //
-// The stream is read over the client's injected `fetch` + `ReadableStream`
-// (never `EventSource`, which cannot send the `Authorization` header). The
-// gateway sends an initial `state` event carrying the record's full projected
+// The stream is read over the client's `fetch` + `ReadableStream` (never
+// `EventSource`, which cannot send the `Authorization` header). The gateway
+// sends an initial `state` event carrying the record's full projected
 // snapshot, then a live event per change (`poe_status_changed`,
 // `cardano_submission_failed`) carrying the same snapshot shape, plus a
 // keepalive `ping` every ~30s. Every frame's SSE `id` is the record's durable
 // event sequence; a reconnect sends it back as `last-event-id` so the gateway
 // replays exactly the missed events.
 //
+// A stream has no natural end, so no total time limit applies to a connection.
+// What ends one is silence: with a keepalive every ~30s, a connection that has
+// delivered nothing for 90 seconds is dead whatever the socket claims, and is
+// replaced. The wait as a whole is bounded by its own deadline.
+//
 // The parser owns the bytes and mirrors the gateway's own safety limits: a
 // single line over 64 KiB or an accumulated event over 256 KiB is a protocol
 // error that drops the connection (and reconnects) rather than buffering
 // without bound.
 
-import { parseRetryAfter, throwIfNotOk } from './http-helpers';
+import { after, type Timer } from '../timer';
+import { httpErrorFrom, parseRetryAfter } from './http-helpers';
+import { MalformedResponseError } from './malformed-response-error';
 import { PoeFailedError } from './poe-failed-error';
 import { PoeWaitTimeoutError } from './poe-wait-timeout-error';
-import type { FetchImpl, PoeStatusSnapshot, PoeWaitOptions } from './types';
+import {
+  abortReason,
+  isUnrecoverableExchangeFailure,
+  sleep as abortableSleep,
+  type GatewayTransport,
+} from './transport';
+import type { PoeStatusSnapshot, PoeWaitOptions } from './types';
 
-interface ResolvedConfig {
-  readonly apiKey: string | undefined;
-  readonly baseUrl: string;
-  readonly fetch: FetchImpl;
-}
+/**
+ * How long a wait lasts when the caller names no deadline. A record normally
+ * confirms within minutes; half an hour leaves room for a congested chain
+ * while still guaranteeing that a wait nobody bounded comes back.
+ */
+const DEFAULT_WAIT_TIMEOUT_MS = 30 * 60_000;
+
+/**
+ * Silence after which a connection counts as dead: three missed keepalives.
+ * It runs from the moment the request is sent, so it also bounds a connection
+ * that never produces a response.
+ */
+const SILENCE_LIMIT_MS = 90_000;
 
 /** Mirror of the gateway's per-line SSE parser cap. */
 const MAX_SSE_LINE_BYTES = 65_536;
@@ -188,26 +209,37 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   return out;
 }
 
-function abortReason(signal: AbortSignal): unknown {
-  return signal.reason ?? new DOMException('This operation was aborted', 'AbortError');
+/** A connection that delivered nothing for `SILENCE_LIMIT_MS`. */
+class StreamSilentError extends Error {
+  constructor() {
+    super(`no data for ${SILENCE_LIMIT_MS} ms`);
+    this.name = 'StreamSilentError';
+  }
 }
 
-/** Abortable sleep; rejects with the signal's reason when aborted. */
-function defaultSleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(abortReason(signal));
-      return;
-    }
+/**
+ * Settle as `step` does, unless it stays pending for `SILENCE_LIMIT_MS`: then
+ * the connection is aborted and the result is a `StreamSilentError`. The race
+ * is settled here rather than left to the abort, so a stream that does not
+ * observe its signal cannot keep the reader waiting.
+ */
+function unlessSilent<T>(step: Promise<T>, connection: AbortController): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      reject(abortReason(signal!));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
+      const error = new StreamSilentError();
+      reject(error);
+      connection.abort(error);
+    }, SILENCE_LIMIT_MS);
+    step.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
   });
 }
 
@@ -234,7 +266,7 @@ function evaluateSnapshot(
  * contract.
  */
 export async function waitForPoe(
-  config: ResolvedConfig,
+  transport: GatewayTransport,
   poeId: string,
   options: PoeWaitInternalOptions,
 ): Promise<PoeStatusSnapshot> {
@@ -248,10 +280,11 @@ export async function waitForPoe(
   callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
 
   const state: { lastSnapshot: PoeStatusSnapshot | null } = { lastSnapshot: null };
+  const timeoutMs = options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS;
 
-  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let deadline: Timer | undefined;
   const contenders: Promise<PoeStatusSnapshot>[] = [
-    streamUntilTarget(config, poeId, options, controller.signal, state),
+    streamUntilTarget(transport, poeId, options, controller.signal, state),
     // The abort contender settles the race even when the in-flight read does
     // not observe the signal (a fetch whose body stream is signal-agnostic
     // would otherwise leave the wait hanging on a pending read()).
@@ -260,30 +293,25 @@ export async function waitForPoe(
         once: true,
       });
     }),
+    new Promise<never>((_, reject) => {
+      deadline = after(timeoutMs, () => {
+        const err = new PoeWaitTimeoutError({
+          poeId,
+          timeoutMs,
+          lastSnapshot: state.lastSnapshot,
+        });
+        // Reject BEFORE aborting so the deadline (not the abort echo of it)
+        // wins the race; the loop's abort rejection is swallowed below.
+        reject(err);
+        controller.abort(err);
+      });
+    }),
   ];
-  if (options.timeoutMs !== undefined) {
-    const timeoutMs = options.timeoutMs;
-    contenders.push(
-      new Promise<never>((_, reject) => {
-        timeoutTimer = setTimeout(() => {
-          const err = new PoeWaitTimeoutError({
-            poeId,
-            timeoutMs,
-            lastSnapshot: state.lastSnapshot,
-          });
-          // Reject BEFORE aborting so the deadline (not the abort echo of it)
-          // wins the race; the loop's abort rejection is swallowed below.
-          reject(err);
-          controller.abort(err);
-        }, timeoutMs);
-      }),
-    );
-  }
 
   try {
     return await Promise.race(contenders);
   } finally {
-    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
+    deadline?.cancel();
     callerSignal?.removeEventListener('abort', onCallerAbort);
     controller.abort();
     // The losing contenders reject on abort; detach them from unhandled-
@@ -294,15 +322,15 @@ export async function waitForPoe(
 
 /** The reconnect-forever stream loop; resolution/failure settles the race. */
 async function streamUntilTarget(
-  config: ResolvedConfig,
+  transport: GatewayTransport,
   poeId: string,
   options: PoeWaitInternalOptions,
   signal: AbortSignal,
   state: { lastSnapshot: PoeStatusSnapshot | null },
 ): Promise<PoeStatusSnapshot> {
-  const sleep = options.sleep ?? defaultSleep;
+  const sleep = options.sleep ?? abortableSleep;
   const jitter = options.jitter ?? defaultJitter;
-  const url = `${config.baseUrl}/poe/events/${encodeURIComponent(poeId)}`;
+  const path = `/poe/events/${encodeURIComponent(poeId)}`;
   let backoffIndex = 0;
   let lastEventId: string | undefined;
 
@@ -315,81 +343,107 @@ async function streamUntilTarget(
   for (;;) {
     if (signal.aborted) throw abortReason(signal);
 
-    const headers = new Headers({ accept: 'text/event-stream' });
-    if (config.apiKey !== undefined) headers.set('authorization', `Bearer ${config.apiKey}`);
-    // An empty committed id means "no resume point" — the header is omitted,
-    // matching how EventSource treats an empty last event ID string.
-    if (lastEventId !== undefined && lastEventId !== '') headers.set('last-event-id', lastEventId);
+    // Each connection gets its own controller, so silence can end this one
+    // connection without ending the wait.
+    const connection = new AbortController();
+    const onWaitAbort = (): void => connection.abort(abortReason(signal));
+    signal.addEventListener('abort', onWaitAbort, { once: true });
 
-    let response: Response;
     try {
-      response = await config.fetch(url, { method: 'GET', headers, signal });
-    } catch {
-      if (signal.aborted) throw abortReason(signal);
-      // Network / egress failure before any response: transient, back off.
-      await sleep(nextBackoffMs(), signal);
-      continue;
-    }
+      const headers: Record<string, string> = { accept: 'text/event-stream' };
+      // An empty committed id means "no resume point" — the header is omitted,
+      // matching how EventSource treats an empty last event ID string.
+      if (lastEventId !== undefined && lastEventId !== '') headers['last-event-id'] = lastEventId;
 
-    if (!response.ok) {
-      if (response.status === 429 || response.status >= 500) {
-        // 429 is the concurrent-stream cap (honour Retry-After when longer
-        // than the ladder step); 5xx is a transient server fault. Both retry.
-        const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
-        await response.body?.cancel().catch(() => undefined);
-        const backoffMs = nextBackoffMs();
-        const waitMs =
-          response.status === 429 && retryAfterSeconds !== undefined
-            ? Math.max(retryAfterSeconds * 1000, backoffMs)
-            : backoffMs;
-        await sleep(waitMs, signal);
+      let response: Response;
+      try {
+        response = await unlessSilent(
+          transport.openStream({ path, headers, signal: connection.signal }),
+          connection,
+        );
+      } catch (error) {
+        if (signal.aborted) throw abortReason(signal);
+        // A request that can never succeed as configured (a rejected
+        // certificate, an unusable URL) is reported now; waiting out the
+        // deadline would only hide it.
+        if (isUnrecoverableExchangeFailure(error)) throw error;
+        // Any other failure before a response is a passing one: back off.
+        await sleep(nextBackoffMs(), signal);
         continue;
       }
-      // Any other non-OK (401/403/404/422, …) is definitive: surface the
-      // typed error immediately.
-      await throwIfNotOk(response);
-    }
 
-    const body = response.body;
-    if (body === null) {
-      await sleep(nextBackoffMs(), signal);
-      continue;
-    }
+      if (!response.ok) {
+        if (response.status === 408 || response.status === 429 || response.status >= 500) {
+          // A passing refusal (429 is the concurrent-stream cap). Come back
+          // after the ladder step, or later if the gateway asks for longer.
+          const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
+          await response.body?.cancel().catch(() => undefined);
+          const backoffMs = nextBackoffMs();
+          await sleep(
+            retryAfterSeconds === undefined
+              ? backoffMs
+              : Math.max(retryAfterSeconds * 1000, backoffMs),
+            signal,
+          );
+          continue;
+        }
+        // Any other non-OK (401/403/404/422, …) is definitive: surface the
+        // typed error immediately.
+        const text = await unlessSilent(response.text(), connection).catch(() => '');
+        if (signal.aborted) throw abortReason(signal);
+        throw httpErrorFrom(response.status, response.headers, text);
+      }
 
-    const parser = new SseParser();
-    const reader = body.getReader();
-    let deliveredFrame = false;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break; // clean server close without the target: reconnect
-        if (value === undefined) continue;
-        for (const event of parser.feed(value)) {
-          deliveredFrame = true;
-          const snapshot = snapshotFromEvent(event, poeId);
-          if (snapshot === null) continue; // ping / unknown event
-          state.lastSnapshot = snapshot;
-          const verdict = evaluateSnapshot(snapshot, options.target);
-          if (verdict === 'failed') throw new PoeFailedError(snapshot);
-          if (verdict === 'resolve') return snapshot;
+      const body = response.body;
+      if (body === null) {
+        await sleep(nextBackoffMs(), signal);
+        continue;
+      }
+
+      const parser = new SseParser();
+      const reader = body.getReader();
+      let deliveredFrame = false;
+      try {
+        for (;;) {
+          const { done, value } = await unlessSilent(reader.read(), connection);
+          if (done) break; // clean server close without the target: reconnect
+          if (value === undefined) continue;
+          for (const event of parser.feed(value)) {
+            deliveredFrame = true;
+            const snapshot = snapshotFromEvent(event, poeId);
+            if (snapshot === null) continue; // ping / unknown event
+            // A stream that reports on another record is not an answer to
+            // this wait, however healthy it looks.
+            if (snapshot.id !== poeId) {
+              throw new MalformedResponseError({ httpStatus: response.status, endpoint: path });
+            }
+            state.lastSnapshot = snapshot;
+            const verdict = evaluateSnapshot(snapshot, options.target);
+            if (verdict === 'failed') throw new PoeFailedError(snapshot);
+            if (verdict === 'resolve') return snapshot;
+          }
+          lastEventId = parser.lastEventId ?? lastEventId;
         }
         lastEventId = parser.lastEventId ?? lastEventId;
+      } catch (err) {
+        if (err instanceof PoeFailedError || err instanceof MalformedResponseError) throw err;
+        if (signal.aborted) throw abortReason(signal);
+        // A dropped connection, a silent one, and an SSE framing violation
+        // all fall through to the reconnect backoff below, resuming from the
+        // last frame id seen.
+        lastEventId = parser.lastEventId ?? lastEventId;
+      } finally {
+        // Cancelling through the reader also settles a read that is still
+        // pending (the silent case), which a locked stream would refuse.
+        await reader.cancel().catch(() => undefined);
+        reader.releaseLock();
       }
-      lastEventId = parser.lastEventId ?? lastEventId;
-    } catch (err) {
-      if (err instanceof PoeFailedError) throw err;
-      if (signal.aborted) throw abortReason(signal);
-      // A mid-stream read failure (dropped connection) and an SSE framing
-      // violation (SseProtocolError) both fall through to the reconnect
-      // backoff below, resuming from the last frame id seen.
-      lastEventId = parser.lastEventId ?? lastEventId;
-    } finally {
-      reader.releaseLock();
-      await body.cancel().catch(() => undefined);
-    }
 
-    if (deliveredFrame) backoffIndex = 0;
-    await sleep(nextBackoffMs(), signal);
+      if (deliveredFrame) backoffIndex = 0;
+      await sleep(nextBackoffMs(), signal);
+    } finally {
+      signal.removeEventListener('abort', onWaitAbort);
+    }
   }
 }
 

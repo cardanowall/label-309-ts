@@ -1,8 +1,14 @@
-import { cdeDecodeOptions, decode, encode } from 'cbor2';
-import { sortCoreDeterministic } from 'cbor2/sorts';
+import { cdeDecodeOptions, decode } from 'cbor2';
 
+import { encodeItem } from './encode';
 import { CanonicalCborError } from './errors';
+import { assertDeterministicStructure } from './structure';
 
+/**
+ * A value the canonical codec reads and writes. An integer beyond 2^53 - 1 is a
+ * `bigint`. The decoder returns a plain object for a map whose keys are all text
+ * strings and a `Map` for any other; the encoder takes either.
+ */
 export type CanonicalCborValue =
   | null
   | boolean
@@ -12,34 +18,33 @@ export type CanonicalCborValue =
   | Uint8Array
   | readonly CanonicalCborValue[]
   | { readonly [key: string]: CanonicalCborValue }
-  | ReadonlyMap<string | number, CanonicalCborValue>;
+  | ReadonlyMap<CanonicalCborValue, CanonicalCborValue>;
 
-export function encodeCanonicalCbor(value: CanonicalCborValue): Uint8Array {
-  return encode(value, {
-    cde: true,
-    collapseBigInts: true,
-    rejectDuplicateKeys: true,
-    sortKeys: sortCoreDeterministic,
-  });
+/**
+ * Encode `value` to canonical bytes. Throws `CanonicalCborError` for anything
+ * `decodeCanonicalCbor` would not read back as the same value.
+ *
+ * CBOR has no counterpart for `undefined`, so an object property holding it is an
+ * error too, unless `omitUndefined` says that such a property is merely absent.
+ */
+export function encodeCanonicalCbor(
+  value: CanonicalCborValue,
+  options: { readonly omitUndefined?: boolean } = {},
+): Uint8Array {
+  return encodeItem(value, 0, options.omitUndefined ?? false);
 }
 
 export function decodeCanonicalCbor(bytes: Uint8Array): unknown {
+  assertDeterministicStructure(bytes);
   try {
     return decode(bytes, {
       ...cdeDecodeOptions,
       rejectStreaming: true,
       rejectDuplicateKeys: true,
-      // A Label 309 record carries integers, byte/text strings, arrays, maps and
-      // `null` — and nothing else. Without these rejections the major-type-7
-      // surface leaks into the decoder: a float16/32/64 that happens to hold an
-      // integral value (e.g. 1.0) silently decodes to the integer 1 and passes
-      // a `z.literal(1)` / Number.isInteger schema check, so two byte strings
-      // that are NOT byte-identical canonicalise to the same record. That
-      // breaks the cross-implementation parity invariant (the Python twin
-      // already rejects non-integer `v` / `enc.scheme` outright). Reject the
-      // whole non-record surface — floats, negative zero, undefined, and
-      // non-{true,false,null} simple values — so any such input surfaces as
-      // MALFORMED_CBOR via mapDecodeError rather than decoding to a look-alike.
+      // The structure check above has already refused every one of these. They stay
+      // set so that the decoder on its own never reads a float holding an integral
+      // value (1.0) as the integer 1, which would let two different byte strings
+      // canonicalise to the same record.
       rejectFloats: true,
       rejectNegativeZero: true,
       rejectUndefined: true,
@@ -51,20 +56,11 @@ export function decodeCanonicalCbor(bytes: Uint8Array): unknown {
 }
 
 function mapDecodeError(cause: unknown): CanonicalCborError {
+  // What reaches the library has passed the structure check, so what is left is
+  // unsorted or duplicate keys and invalid UTF-8. cbor2 raises the SAME "Duplicate
+  // or out of order key" message for both key violations, and the Label 309
+  // taxonomy puts all three under MALFORMED_CBOR anyway; the specific cause
+  // survives in the human-readable message.
   const message = cause instanceof Error ? cause.message : String(cause);
-  const lower = message.toLowerCase();
-  // Every canonical-decode violation collapses to the single public taxonomy
-  // code MALFORMED_CBOR: indefinite-length (streaming) items, duplicate keys,
-  // non-canonical (unsorted) key ordering, non-minimal integer encodings, and
-  // invalid UTF-8 in text strings. cbor2 raises the SAME "Duplicate or out of
-  // order key" message for both true duplicates AND distinct-but-unsorted keys,
-  // so the two are indistinguishable by message — and per the Label 309 taxonomy
-  // both belong under MALFORMED_CBOR anyway. The specific cause survives in the
-  // human-readable message below; for indefinite-length we state it explicitly
-  // so the diagnostic is not lost when the code is collapsed.
-  const isIndefinite = lower.includes('streaming') || lower.includes('indefinite');
-  const detail = isIndefinite
-    ? `indefinite-length items are not permitted in canonical CBOR: ${message}`
-    : message;
-  return new CanonicalCborError('MALFORMED_CBOR', `cbor decode failed: ${detail}`, { cause });
+  return new CanonicalCborError('MALFORMED_CBOR', `cbor decode failed: ${message}`, { cause });
 }

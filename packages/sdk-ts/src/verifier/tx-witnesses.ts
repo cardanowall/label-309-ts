@@ -8,47 +8,97 @@
 // Unlike label-309 extraction, this decode is purely INFORMATIONAL: it is not
 // fed back into the structural validator, so it is not subject to the
 // canonical-CBOR byte-faithfulness concern that forces `cbor-walker` to slice
-// rather than decode. We therefore decode the body + witness-set slices with
-// the permissive CBOR decoder. The slices themselves are still byte-faithful —
+// rather than decode. It slices all the same: only the fields reported here are
+// read, so nothing else a transaction holds, however deep or unusual, can hide
+// them. The slices are byte-faithful —
 // `decodeTxWitnesses` verifies each signature against `blake2b256(txBody)`,
 // which only equals the on-chain transaction hash when the body bytes are
 // exactly as produced.
 
-import { decodeCbor } from '@cardanowall/crypto-core/cbor';
+import {
+  assertSingleCborItem,
+  cborItemSpans,
+  cborMapEntries,
+  cborStringPayload,
+  readCborHead,
+  type CborHead,
+  type CborSpan,
+} from '@cardanowall/crypto-core/cbor';
 import { blake2b224, blake2b256 } from '@cardanowall/crypto-core/hash';
 import { verifyEd25519 } from '@cardanowall/crypto-core/sig';
 
 import { bytesToHex } from '../hex';
+import { exactInteger } from './cbor-walker';
 import type { VerifyTxOutput, VerifyTxSummary, VerifyTxWitness } from './types';
 
 const ED25519_PUBLIC_KEY_LENGTH = 32;
 const ED25519_SIGNATURE_LENGTH = 64;
 
 // Conway-era transaction body map keys (RFC-style integer keys).
-const BODY_KEY_INPUTS = 0;
-const BODY_KEY_OUTPUTS = 1;
-const BODY_KEY_FEE = 2;
-const BODY_KEY_INVALID_HEREAFTER = 3; // ttl
-const BODY_KEY_INVALID_BEFORE = 8; // validity_interval_start
-const BODY_KEY_REQUIRED_SIGNERS = 14;
-const BODY_KEY_NETWORK_ID = 15;
+const BODY_KEY_INPUTS = 0n;
+const BODY_KEY_OUTPUTS = 1n;
+const BODY_KEY_FEE = 2n;
+const BODY_KEY_INVALID_HEREAFTER = 3n; // ttl
+const BODY_KEY_INVALID_BEFORE = 8n; // validity_interval_start
+const BODY_KEY_REQUIRED_SIGNERS = 14n;
+const BODY_KEY_NETWORK_ID = 15n;
 
 // Witness-set map keys. Key 0 is the vkey witness set; every other key
 // (native scripts, bootstrap witnesses, Plutus v1/v2/v3) is counted as a
 // "script/other" witness without being deep-decoded.
-const WITNESS_KEY_VKEY = 0;
+const WITNESS_KEY_VKEY = 0n;
+const WITNESS_KEY_REDEEMERS = 5n;
 
-// inputs, vkey_witnesses, and required_signers are CBOR sets (tag 258). The
-// permissive decoder may surface a set as a JS `Set` or an `Array` depending
-// on how the producer encoded it; normalise both to an array.
-function asArray(v: unknown): unknown[] {
-  if (v instanceof Set) return [...v];
-  if (Array.isArray(v)) return v;
-  return [];
+// The CBOR tag that marks an array as a mathematical set.
+const CARDANO_SET_TAG = 258n;
+
+/** The values of a map's unsigned-integer keys. */
+function uintKeyedFields(bytes: Uint8Array, head: CborHead): Map<bigint, CborSpan> {
+  const fields = new Map<bigint, CborSpan>();
+  for (const { key, value } of cborMapEntries(bytes, head)) {
+    if (key.mt === 0) fields.set(key.argument, value);
+  }
+  return fields;
 }
 
-function asMap(v: unknown): Map<unknown, unknown> | null {
-  return v instanceof Map ? v : null;
+/** The witness set's fields; none when the bytes are not a CBOR map. */
+function witnessSetFields(witnessSetBytes: Uint8Array): Map<bigint, CborSpan> {
+  assertSingleCborItem(witnessSetBytes);
+  const head = readCborHead(witnessSetBytes, 0);
+  return head.mt === 5 ? uintKeyedFields(witnessSetBytes, head) : new Map();
+}
+
+/** The elements of the array in `span`, none for any other value. */
+function arrayElements(bytes: Uint8Array, span: CborSpan | undefined): CborSpan[] {
+  if (span === undefined) return [];
+  const head = readCborHead(bytes, span.start);
+  return head.mt === 4 ? cborItemSpans(bytes, head) : [];
+}
+
+/**
+ * The elements of the set in `span`, none for any other value. Since Conway a set
+ * may be a tagged array instead of a bare one; both carry the same elements.
+ */
+function setElements(bytes: Uint8Array, span: CborSpan | undefined): CborSpan[] {
+  if (span === undefined) return [];
+  const { mt, argument, payloadStart } = readCborHead(bytes, span.start);
+  return arrayElements(
+    bytes,
+    mt === 6 && argument === CARDANO_SET_TAG ? { start: payloadStart, end: span.end } : span,
+  );
+}
+
+/** The byte string in `span`, or `null` when another type is there. */
+function byteString(bytes: Uint8Array, span: CborSpan | undefined): Uint8Array | null {
+  if (span === undefined || readCborHead(bytes, span.start).mt !== 2) return null;
+  return cborStringPayload(bytes, span.start);
+}
+
+/** The unsigned integer in `span`, or `null` when another type is there. */
+function uint(bytes: Uint8Array, span: CborSpan | undefined): bigint | null {
+  if (span === undefined) return null;
+  const head = readCborHead(bytes, span.start);
+  return head.mt === 0 ? head.argument : null;
 }
 
 /**
@@ -56,35 +106,33 @@ function asMap(v: unknown): Map<unknown, unknown> | null {
  * the transaction body.
  *
  * Each Cardano vkey witness is `[vkey(32B), signature(64B)]`; the signed
- * message is `blake2b256(txBody)` (the transaction hash). A witness whose vkey
- * or signature is malformed, or whose signature does not verify, is reported
- * with `signature_valid: false` rather than dropped — the caller surfaces it
- * informationally and never fails the record on it.
+ * message is `blake2b256(txBody)` (the transaction hash). A witness whose
+ * signature is malformed or does not verify is reported with
+ * `signature_valid: false` rather than dropped — the caller surfaces it
+ * informationally and never fails the record on it. A witness without a 32-byte
+ * vkey names nobody and is left out. Throws `RangeError` when the witness set is
+ * not one well-formed CBOR item.
  */
 export function decodeTxWitnesses(
   witnessSetBytes: Uint8Array,
   txBodyBytes: Uint8Array,
 ): VerifyTxWitness[] {
-  const witnessSet = asMap(decodeCbor(witnessSetBytes));
-  if (witnessSet === null) return [];
-  const vkeyWitnesses = asArray(witnessSet.get(WITNESS_KEY_VKEY));
+  const vkeyWitnesses = witnessSetFields(witnessSetBytes).get(WITNESS_KEY_VKEY);
   const txHash = blake2b256(txBodyBytes);
 
   const out: VerifyTxWitness[] = [];
-  for (const entry of vkeyWitnesses) {
-    const pair = asArray(entry);
-    const vkey = pair[0];
-    const signature = pair[1];
+  for (const witness of setElements(witnessSetBytes, vkeyWitnesses)) {
+    const pair = arrayElements(witnessSetBytes, witness);
+    const vkey = byteString(witnessSetBytes, pair[0]);
+    const signature = byteString(witnessSetBytes, pair[1]);
     if (
-      !(vkey instanceof Uint8Array) ||
-      vkey.length !== ED25519_PUBLIC_KEY_LENGTH ||
-      !(signature instanceof Uint8Array) ||
-      signature.length !== ED25519_SIGNATURE_LENGTH
+      vkey?.length !== ED25519_PUBLIC_KEY_LENGTH ||
+      signature?.length !== ED25519_SIGNATURE_LENGTH
     ) {
       // A structurally malformed witness still describes an attempted
       // authorisation; surface what we can (when the vkey is a valid pubkey)
       // and mark the signature invalid.
-      if (vkey instanceof Uint8Array && vkey.length === ED25519_PUBLIC_KEY_LENGTH) {
+      if (vkey?.length === ED25519_PUBLIC_KEY_LENGTH) {
         out.push({
           type: 'vkey',
           vkey: bytesToHex(vkey),
@@ -116,14 +164,23 @@ export function decodeTxWitnesses(
  * "script/other" count without deep-decoding their contents.
  */
 function countScriptWitnesses(witnessSetBytes: Uint8Array): number {
-  const witnessSet = asMap(decodeCbor(witnessSetBytes));
-  if (witnessSet === null) return 0;
   let count = 0;
-  for (const [key, value] of witnessSet) {
+  for (const [key, value] of witnessSetFields(witnessSetBytes)) {
     if (key === WITNESS_KEY_VKEY) continue;
-    count += asArray(value).length;
+    count +=
+      key === WITNESS_KEY_REDEEMERS
+        ? countRedeemers(witnessSetBytes, value)
+        : setElements(witnessSetBytes, value).length;
   }
   return count;
+}
+
+/** Redeemers are a map or a plain array, never a tagged set. */
+function countRedeemers(witnessSetBytes: Uint8Array, span: CborSpan): number {
+  const head = readCborHead(witnessSetBytes, span.start);
+  return head.mt === 5
+    ? cborMapEntries(witnessSetBytes, head).length
+    : arrayElements(witnessSetBytes, span).length;
 }
 
 /**
@@ -140,18 +197,17 @@ export function decodeTxSummary(
   witnessSetBytes: Uint8Array,
   network: 'mainnet' | 'preprod',
 ): VerifyTxSummary {
-  const body = asMap(decodeCbor(txBodyBytes));
-  if (body === null) {
+  assertSingleCborItem(txBodyBytes);
+  const head = readCborHead(txBodyBytes, 0);
+  if (head.mt !== 5) {
     throw new RangeError('MALFORMED_CBOR: tx body is not a CBOR map');
   }
-
-  const inputs = asArray(body.get(BODY_KEY_INPUTS));
-  const outputsRaw = asArray(body.get(BODY_KEY_OUTPUTS));
+  const body = uintKeyedFields(txBodyBytes, head);
 
   const outputs: VerifyTxOutput[] = [];
   let totalOutput = 0n;
-  for (const o of outputsRaw) {
-    const { addressBytes, lovelace } = readOutput(o);
+  for (const output of arrayElements(txBodyBytes, body.get(BODY_KEY_OUTPUTS))) {
+    const { addressBytes, lovelace } = readOutput(txBodyBytes, output);
     totalOutput += lovelace;
     outputs.push({
       address: encodeCardanoAddress(addressBytes, network),
@@ -159,35 +215,33 @@ export function decodeTxSummary(
     });
   }
 
-  const requiredSigners = asArray(body.get(BODY_KEY_REQUIRED_SIGNERS))
-    .filter((s): s is Uint8Array => s instanceof Uint8Array)
-    .map((s) => bytesToHex(s));
+  const requiredSigners = setElements(txBodyBytes, body.get(BODY_KEY_REQUIRED_SIGNERS))
+    .map((signer) => byteString(txBodyBytes, signer))
+    .filter((signer) => signer !== null)
+    .map((signer) => bytesToHex(signer));
 
   const summary: {
     -readonly [K in keyof VerifyTxSummary]: VerifyTxSummary[K];
   } = {
-    fee_lovelace: coinToString(body.get(BODY_KEY_FEE)),
-    input_count: inputs.length,
+    fee_lovelace: coin(txBodyBytes, body.get(BODY_KEY_FEE)).toString(),
+    input_count: setElements(txBodyBytes, body.get(BODY_KEY_INPUTS)).length,
     output_count: outputs.length,
     outputs,
     total_output_lovelace: totalOutput.toString(),
     script_witness_count: countScriptWitnesses(witnessSetBytes),
   };
 
-  const invalidBefore = body.get(BODY_KEY_INVALID_BEFORE);
-  if (typeof invalidBefore === 'number') summary.invalid_before = invalidBefore;
-  else if (typeof invalidBefore === 'bigint') summary.invalid_before = Number(invalidBefore);
+  const invalidBefore = uint(txBodyBytes, body.get(BODY_KEY_INVALID_BEFORE));
+  if (invalidBefore !== null) summary.invalid_before = exactInteger(invalidBefore);
 
-  const invalidHereafter = body.get(BODY_KEY_INVALID_HEREAFTER);
-  if (typeof invalidHereafter === 'number') summary.invalid_hereafter = invalidHereafter;
-  else if (typeof invalidHereafter === 'bigint')
-    summary.invalid_hereafter = Number(invalidHereafter);
+  const invalidHereafter = uint(txBodyBytes, body.get(BODY_KEY_INVALID_HEREAFTER));
+  if (invalidHereafter !== null) summary.invalid_hereafter = exactInteger(invalidHereafter);
 
   if (requiredSigners.length > 0) summary.required_signer_key_hashes = requiredSigners;
 
-  const networkId = body.get(BODY_KEY_NETWORK_ID);
-  if (typeof networkId === 'number') summary.network_id = networkId;
-  else if (typeof networkId === 'bigint') summary.network_id = Number(networkId);
+  const networkId = uint(txBodyBytes, body.get(BODY_KEY_NETWORK_ID));
+  // The network ids the ledger defines: testnet and mainnet.
+  if (networkId === 0n || networkId === 1n) summary.network_id = Number(networkId);
 
   return summary;
 }
@@ -196,33 +250,36 @@ export function decodeTxSummary(
 // `{0: address, 1: amount}` (post-Babbage). `amount` is either a bare coin
 // (uint) or a `[coin, multiasset]` pair — only the coin (lovelace) component is
 // summarised here.
-function readOutput(output: unknown): { addressBytes: Uint8Array; lovelace: bigint } {
-  let address: unknown;
-  let amount: unknown;
-  if (Array.isArray(output)) {
-    address = output[0];
-    amount = output[1];
-  } else if (output instanceof Map) {
-    address = output.get(0);
-    amount = output.get(1);
+function readOutput(
+  bytes: Uint8Array,
+  output: CborSpan,
+): { addressBytes: Uint8Array; lovelace: bigint } {
+  const head = readCborHead(bytes, output.start);
+  let address: CborSpan | undefined;
+  let amount: CborSpan | undefined;
+  if (head.mt === 4) {
+    [address, amount] = cborItemSpans(bytes, head);
+  } else if (head.mt === 5) {
+    const fields = uintKeyedFields(bytes, head);
+    address = fields.get(0n);
+    amount = fields.get(1n);
   } else {
     throw new RangeError('MALFORMED_CBOR: tx output is neither a CBOR array nor a CBOR map');
   }
-  if (!(address instanceof Uint8Array)) {
+  const addressBytes = byteString(bytes, address);
+  if (addressBytes === null) {
     throw new RangeError('MALFORMED_CBOR: tx output address is not a byte string');
   }
-  const lovelace = Array.isArray(amount) ? toBigInt(amount[0]) : toBigInt(amount);
-  return { addressBytes: address, lovelace };
+  const [coinWithAssets] = arrayElements(bytes, amount);
+  return { addressBytes, lovelace: coin(bytes, coinWithAssets ?? amount) };
 }
 
-function coinToString(v: unknown): string {
-  return toBigInt(v).toString();
-}
-
-function toBigInt(v: unknown): bigint {
-  if (typeof v === 'bigint') return v;
-  if (typeof v === 'number' && Number.isInteger(v)) return BigInt(v);
-  throw new RangeError(`MALFORMED_CBOR: expected an integer coin value, got ${typeof v}`);
+function coin(bytes: Uint8Array, span: CborSpan | undefined): bigint {
+  const value = uint(bytes, span);
+  if (value === null) {
+    throw new RangeError('MALFORMED_CBOR: expected a non-negative integer coin value');
+  }
+  return value;
 }
 
 // -----------------------------------------------------------------------------

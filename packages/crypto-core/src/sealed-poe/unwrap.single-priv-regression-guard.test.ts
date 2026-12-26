@@ -17,7 +17,7 @@ import { describe, expect, it } from 'vitest';
 
 import { eciesSealedPoeUnwrap } from './unwrap';
 import { SEALED_POE_AEAD, type SealedEnvelope, type X25519Slot } from './wrap';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(here, '../../tests/fixtures/sealed-poe');

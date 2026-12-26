@@ -118,7 +118,7 @@ describe('encodeAgeXWingRecipient', () => {
     const recipient = encodeAgeXWingRecipient(publicKey);
     // Byte-identity with the reference encoder on a genuine X-Wing key.
     expect(recipient).toBe(bech32.encode('age1pqc', bech32.toWords(publicKey), false));
-    const decoded = bech32.decodeToBytes(recipient);
+    const decoded = bech32.decodeToBytes(recipient, false);
     expect(decoded.prefix).toBe('age1pqc');
     expect(decoded.bytes.length).toBe(1216);
     expect(Array.from(decoded.bytes)).toEqual(Array.from(publicKey));
@@ -130,7 +130,7 @@ describe('encodeAgeXWingRecipient', () => {
       expect(pub.length).toBe(1216);
       const recipient = encodeAgeXWingRecipient(pub);
       expect(recipient).toBe(bech32.encode('age1pqc', bech32.toWords(pub), false));
-      const decoded = bech32.decodeToBytes(recipient);
+      const decoded = bech32.decodeToBytes(recipient, false);
       expect(decoded.prefix).toBe('age1pqc');
       expect(Array.from(decoded.bytes)).toEqual(Array.from(pub));
     }

@@ -75,44 +75,92 @@ export function sortIssues(issues: ReadonlyArray<ValidationIssue>): ValidationIs
     );
 }
 
-// A mutable per-run sink the pipeline steps append to; the report assembly
-// sorts once at emission.
+// What an error-severity issue says, fixed where it is raised:
+//
+//   * `record`: the record is wrong, whoever verifies it. Verdict `failed`.
+//   * `run`: this run could not establish something. Verdict `unverifiable`.
+//
+// Most codes always mean the same thing, so the class has a default by code.
+// The exception is passed in at the place that knows better: a failure that
+// cannot tell a wrong credential from tampered bytes is `run` there and
+// `record` once another copy proved the credential right.
+export type IssueClass = 'record' | 'run';
+
+const RUN_CLASS_CODES: ReadonlySet<ErrorCode> = new Set<ErrorCode>([
+  // The network, a provider, or a policy of this deployment.
+  'TX_NOT_FOUND',
+  'PROVIDER_UNAVAILABLE',
+  'TX_INTEGRITY_MISMATCH',
+  'CONTENT_UNAVAILABLE',
+  'CONTENT_FETCH_LIMIT_EXCEEDED',
+  'CIPHERTEXT_UNAVAILABLE',
+  'MERKLE_LEAVES_UNAVAILABLE',
+  'URI_TARGET_FORBIDDEN',
+  // The credentials the caller brought.
+  'WRONG_RECIPIENT_KEY',
+  'WRONG_DECRYPTION_INPUT_SHAPE',
+  'ENC_PASSPHRASE_EMPTY',
+  'ENC_PASSPHRASE_UNNORMALIZABLE',
+  'KDF_DERIVATION_FAILED',
+]);
+
+export function defaultIssueClass(code: ErrorCode): IssueClass {
+  return RUN_CLASS_CODES.has(code) ? 'run' : 'record';
+}
+
+export interface IssueOptions {
+  /** A context-promoted severity, for dual-severity codes only. */
+  readonly severity?: Severity;
+  readonly issueClass?: IssueClass;
+}
+
+// The issues of one run. Pipeline steps append; the report sorts once.
 export class IssueSink {
-  private readonly issues: ValidationIssue[] = [];
+  private readonly entries: Array<{ issue: ValidationIssue; issueClass: IssueClass }> = [];
 
-  push(issue: ValidationIssue): void {
-    this.issues.push(issue);
+  add(code: ErrorCode, path: IssuePath, message: string, options: IssueOptions = {}): void {
+    this.entries.push({
+      issue: issueOf(code, path, message, options.severity),
+      issueClass: options.issueClass ?? defaultIssueClass(code),
+    });
   }
 
-  add(code: ErrorCode, path: IssuePath, message: string, severity?: Severity): void {
-    this.issues.push(issueOf(code, path, message, severity));
-  }
-
-  // Idempotent add: a no-op when the sink already holds an issue with the
-  // same code, path, and effective severity. Used where two pipeline layers
-  // can legitimately conclude the same fact about the same location (e.g.
-  // the structural validator and the signature pass both finding a signature
-  // entry unsupported) and the report must carry it exactly once.
-  addOnce(code: ErrorCode, path: IssuePath, message: string, severity?: Severity): void {
-    const issue = issueOf(code, path, message, severity);
-    const duplicate = this.issues.some(
-      (existing) =>
-        existing.code === issue.code &&
-        existing.severity === issue.severity &&
-        compareIssuePaths(existing.path, issue.path) === 0,
+  // A no-op when the sink already holds an issue with the same code, path and
+  // severity: two steps may conclude the same fact about the same place, and
+  // the report carries it once.
+  addOnce(code: ErrorCode, path: IssuePath, message: string, options: IssueOptions = {}): void {
+    const severity = options.severity ?? SEVERITY[code];
+    const duplicate = this.entries.some(
+      ({ issue }) =>
+        issue.code === code &&
+        issue.severity === severity &&
+        compareIssuePaths(issue.path, path) === 0,
     );
-    if (!duplicate) this.issues.push(issue);
+    if (!duplicate) this.add(code, path, message, options);
   }
 
+  /** Issues raised elsewhere (the structural validator), each of its code's default class. */
   pushAll(issues: ReadonlyArray<ValidationIssue>): void {
-    this.issues.push(...issues);
-  }
-
-  has(code: ErrorCode): boolean {
-    return this.issues.some((i) => i.code === code);
+    for (const issue of issues) {
+      this.entries.push({ issue, issueClass: defaultIssueClass(issue.code) });
+    }
   }
 
   sorted(): ValidationIssue[] {
-    return sortIssues(this.issues);
+    return sortIssues(this.entries.map(({ issue }) => issue));
+  }
+
+  /**
+   * The verdict the issues allow. Only error severity counts, and an error
+   * about the record outweighs any number of errors about the run.
+   */
+  verdict(): 'valid' | 'unverifiable' | 'failed' {
+    let sawRunError = false;
+    for (const { issue, issueClass } of this.entries) {
+      if (issue.severity !== 'error') continue;
+      if (issueClass === 'record') return 'failed';
+      sawRunError = true;
+    }
+    return sawRunError ? 'unverifiable' : 'valid';
   }
 }

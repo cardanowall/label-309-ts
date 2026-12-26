@@ -11,9 +11,9 @@
 //
 //   3. `publishMerkle({leaves, signer?})` — anchor an arbitrary number of leaf
 //      hashes under a single RFC 9162 §2.1.1 root, with the leaves-list CBOR
-//      uploaded to Arweave via /uploads. The helper quotes internally from the
-//      exact-width record-size estimate, enforces the caller's price cap, and
-//      refreshes the price lock when the upload outlived it.
+//      uploaded to Arweave. The helper quotes internally from the exact-width
+//      record-size estimate, enforces the caller's price cap, and refreshes
+//      the price lock when the upload outlived it.
 //
 // The sealed-PoE flow lives in `./sealed`: the two-phase `sealPrepare` /
 // `submitSealed` pair plus the one-shot `publishSealed` wrapper.
@@ -41,17 +41,13 @@ import {
 } from '@cardanowall/poe-standard';
 
 import { estimateRecordBytes, type RecordShape } from '../estimate/index';
+import { bytesToHex } from '../hex';
 import { MaxUsdExceededError } from './max-usd-exceeded-error';
 import { assembleCoseSign1, prepareSigStructure } from './off-host-sign';
-import { PartialUploadError } from './partial-upload-error';
-import { parseHttpError } from './parse-http-error';
-import {
-  uploadResumable,
-  DEFAULT_RESUMABLE_THRESHOLD_BYTES,
-  type SingleShotUpload,
-} from './resumable-upload';
+import { requestQuote, submitRecord } from './poe-wire';
+import { isCharge, uploadResumable } from './resumable-upload';
+import type { GatewayTransport } from './transport';
 import type {
-  FetchImpl,
   PublishContentInput,
   PublishMerkleInput,
   PublishMerkleResponse,
@@ -60,33 +56,18 @@ import type {
   QuoteInput,
   QuoteResponse,
   Signer,
-  StorageTarget,
   SupportedHashAlg,
-  UploadsResponse,
-  UploadSuccessEntry,
 } from './types';
 
 const ED25519_PUBLIC_KEY_LENGTH = 32;
 const ED25519_SIGNATURE_LENGTH = 64;
 const LEAF_DIGEST_LENGTH = 32;
-const STORAGE_TARGET_ARWEAVE = 'arweave' as const;
 
 // An Arweave transaction id is always 43 base64url characters, so a not-yet-
 // minted `ar://<tx>` URI has a fixed final width. Charging a placeholder of
 // exactly that width in a pre-upload record-size estimate keeps the quoted
 // `record_bytes` an upper bound of the published record.
 const ARWEAVE_TX_ID_CHARS = 43;
-
-// The prefix of the deterministic leaves-list upload idempotency key, and how
-// many leading hex characters of the leaves-list digest the key carries.
-const MERKLE_UPLOAD_KEY_PREFIX = 'merkle1-';
-const MERKLE_UPLOAD_KEY_DIGEST_CHARS = 32;
-
-export interface ResolvedPublishConfig {
-  readonly apiKey: string | undefined;
-  readonly baseUrl: string;
-  readonly fetch: FetchImpl;
-}
 
 export class PublishError extends Error {
   readonly code:
@@ -115,7 +96,7 @@ const SUPERSEDES_HEX_LENGTH = 64;
  * Resolve the effective co-hash algorithm set from a primary choice plus any
  * extra algorithms: the union in first-seen order, deduplicated by wire id,
  * defaulting to a single `sha2-256` when both are empty. A single algorithm
- * therefore encodes identically to the pre-co-hash behaviour.
+ * therefore yields a `hashes` map with exactly one entry.
  */
 export function resolveHashAlgs(
   primary: SupportedHashAlg | undefined,
@@ -159,10 +140,6 @@ export function validateFetchSetUris(uris: readonly string[] | undefined): strin
     }
   }
   return [...uris];
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /** The value of one hex digit, or `undefined` for any other character. */
@@ -239,42 +216,10 @@ export function assertSigner(signer: Signer): void {
   }
 }
 
-function buildJsonHeaders(apiKey: string | undefined, idempotencyKey?: string): Headers {
-  const headers = new Headers({ 'content-type': 'application/json', accept: 'application/json' });
-  if (apiKey !== undefined) headers.set('authorization', `Bearer ${apiKey}`);
-  if (idempotencyKey !== undefined) headers.set('idempotency-key', idempotencyKey);
-  return headers;
-}
-
-async function readJson(response: Response): Promise<unknown> {
-  const text = await response.text();
-  if (text.length === 0) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
-function parseRetryAfter(header: string | null): number | undefined {
-  if (header === null) return undefined;
-  const parsed = Number(header);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-async function throwIfNotOk(response: Response): Promise<void> {
-  if (response.ok) return;
-  const body = await readJson(response);
-  const requestId = response.headers.get('x-request-id') ?? undefined;
-  const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
-  throw parseHttpError({ httpStatus: response.status, body, requestId, retryAfterSeconds });
-}
-
 /**
  * Sign a record path-1 (in-memory Ed25519 / KMS / HSM) and return the final
- * canonical-CBOR bytes ready for /publish. The signature is embedded into
- * the record's `sigs[]` field — the wire `signatures` parameter on /publish
- * is reserved for the path-2 wallet flow (CIP-30 cose_key sidecar).
+ * canonical-CBOR bytes ready for /publish. The signature is embedded into the
+ * record's `sigs[]` field; the record bytes are everything /publish receives.
  */
 async function signAndEncodeRecord(record: PoeRecord, signer: Signer): Promise<Uint8Array> {
   const { sigStructureBytes } = prepareSigStructure({
@@ -305,104 +250,6 @@ export async function encodeRecord(
 ): Promise<Uint8Array> {
   if (signer === undefined) return encodePoeRecord(record);
   return signAndEncodeRecord(record, signer);
-}
-
-export async function postPublish(
-  config: ResolvedPublishConfig,
-  recordBytesHex: string,
-  quoteId: string,
-  idempotencyKey: string | undefined,
-): Promise<PublishResponse> {
-  const body = { record: recordBytesHex, quote_id: quoteId };
-  const response = await config.fetch(`${config.baseUrl}/poe/publish`, {
-    method: 'POST',
-    headers: buildJsonHeaders(config.apiKey, idempotencyKey),
-    body: JSON.stringify(body),
-  });
-  await throwIfNotOk(response);
-  const parsed = (await readJson(response)) as Omit<PublishResponse, 'dedup_hit'>;
-  return { ...parsed, dedup_hit: response.status === 200 };
-}
-
-/** POST a quote request for the given byte counts and return the price lock. */
-export async function postQuote(
-  config: ResolvedPublishConfig,
-  input: QuoteInput,
-): Promise<QuoteResponse> {
-  const body = {
-    record_bytes: input.recordBytes,
-    recipient_count: input.recipientCount,
-    file_bytes_total: input.fileBytesTotal,
-  };
-  const response = await config.fetch(`${config.baseUrl}/poe/quote`, {
-    method: 'POST',
-    headers: buildJsonHeaders(config.apiKey),
-    body: JSON.stringify(body),
-  });
-  await throwIfNotOk(response);
-  return (await readJson(response)) as QuoteResponse;
-}
-
-// Single-shot multipart upload of one blob, resolving its `ar://` URI. Backs
-// the small-blob branch of `uploadBlob` and the resumable helper's
-// below-threshold fast path.
-const singleShotUpload =
-  (config: ResolvedPublishConfig): SingleShotUpload =>
-  async ({ target, bytes, idempotencyKey, signal }) => {
-    const form = new FormData();
-    form.append('target', target);
-    form.append(
-      'file_0',
-      new Blob([bytes as unknown as ArrayBuffer], { type: 'application/octet-stream' }),
-      'file_0.bin',
-    );
-    const headers = new Headers({ accept: 'application/json' });
-    if (config.apiKey !== undefined) headers.set('authorization', `Bearer ${config.apiKey}`);
-    if (idempotencyKey !== undefined) headers.set('idempotency-key', idempotencyKey);
-    const response = await config.fetch(`${config.baseUrl}/poe/uploads`, {
-      method: 'POST',
-      headers,
-      body: form,
-      ...(signal ? { signal } : {}),
-    });
-    await throwIfNotOk(response);
-    const result = (await readJson(response)) as UploadsResponse;
-    const entry = result.uploads[0];
-    if (entry === undefined || entry.ok === false) {
-      throw new PartialUploadError(result);
-    }
-    const ok = entry as UploadSuccessEntry;
-    return { uri: ok.uri, sha256: ok.sha256, bytes: ok.bytes };
-  };
-
-// Upload one blob (sealed ciphertext or Merkle leaves-list) and return its
-// `ar://` URI. A blob at or below the resumable threshold takes the unchanged
-// single-shot multipart path; a larger blob transparently uses the resumable
-// session flow so a multi-GB ciphertext clears CDN/proxy single-request caps.
-// Both paths end at the same URI, so the publisher helpers' signatures and
-// on-chain record shape are unaffected by the blob's size.
-export async function uploadBlob(
-  config: ResolvedPublishConfig,
-  bytes: Uint8Array,
-  idempotencyKey: string | undefined,
-  chunkBytes: number | undefined,
-): Promise<string> {
-  const target: StorageTarget = STORAGE_TARGET_ARWEAVE;
-  if (bytes.byteLength <= DEFAULT_RESUMABLE_THRESHOLD_BYTES) {
-    const single = await singleShotUpload(config)({
-      target,
-      bytes,
-      ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-    });
-    return single.uri;
-  }
-  const result = await uploadResumable(config, singleShotUpload(config), {
-    target,
-    source: bytes,
-    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
-    ...(chunkBytes !== undefined ? { chunkBytes } : {}),
-  });
-  return result.uri;
 }
 
 // =============================================================================
@@ -475,39 +322,234 @@ export function normalizeMaxUsdMicros(value: bigint | string | undefined): bigin
 }
 
 /**
- * Refuse to proceed when the quoted price exceeds the caller's cap in USD
- * micro-cents. Money stays an integer in-process and a decimal string on the
- * wire, so the comparison parses the gateway's `amount` string exactly.
+ * Every number read from a quote is held against micro-USD: the caller's cap,
+ * a price shown before, a charge. A quote in another currency has no such
+ * number, however its amounts look.
  */
-export function enforceMaxUsdMicros(maxUsdMicros: bigint | undefined, quote: QuoteResponse): void {
-  if (maxUsdMicros === undefined) return;
+function assertInUsd(quote: QuoteResponse): void {
+  if (quote.currency !== 'USD') {
+    throw new PublishError(
+      'INVALID_QUOTE_AMOUNT',
+      `a quote in ${JSON.stringify(quote.currency)} is not a price in USD`,
+    );
+  }
+}
+
+/**
+ * A quote's price as an integer. Money is a run of decimal digits on the wire;
+ * anything else (a sign, a fraction, an exponent) is not a price this client
+ * compares.
+ */
+export function quotedUsdMicros(quote: QuoteResponse): bigint {
+  assertInUsd(quote);
   if (!/^\d+$/.test(quote.amount)) {
     throw new PublishError(
       'INVALID_QUOTE_AMOUNT',
       `quote amount ${JSON.stringify(quote.amount)} is not a decimal micro-USD string`,
     );
   }
-  if (BigInt(quote.amount) > maxUsdMicros) {
-    throw new MaxUsdExceededError({ quotedUsdMicros: quote.amount, maxUsdMicros });
-  }
+  return BigInt(quote.amount);
 }
 
 /**
- * Re-establish the price lock when a slow step (a storage upload) outlived
- * the quote's TTL: fetch a fresh quote for the same shape and re-enforce the
- * price cap against the NEW price — FX may have moved while the upload ran,
- * and the cap is a promise about what gets spent.
+ * The two things a quote is made of for a publish whose files are stored
+ * first: the storage of the files, charged as each file arrives, and what the
+ * publish itself charges (network and service). `undefined` when the quote
+ * does not carry its parts as plain decimal integers.
  */
-export async function refreshQuoteIfStale(
-  config: ResolvedPublishConfig,
+function quoteParts(
   quote: QuoteResponse,
-  input: QuoteInput,
+): { readonly storage: bigint; readonly publish: bigint } | undefined {
+  assertInUsd(quote);
+  // The answer is read as it came: only the members asked for were checked.
+  const breakdown = quote.breakdown as Partial<Record<string, unknown>> | null | undefined;
+  if (typeof breakdown !== 'object' || breakdown === null) return undefined;
+  const parts: bigint[] = [];
+  for (const name of ['storage_usd_micros', 'network_usd_micros', 'service_usd_micros']) {
+    const part = breakdown[name];
+    if (typeof part !== 'string' || !/^\d+$/.test(part)) return undefined;
+    parts.push(BigInt(part));
+  }
+  return { storage: parts[0]!, publish: parts[1]! + parts[2]! };
+}
+
+/** The charges the gateway named, added up. */
+function namedCharges(charges: ReadonlyArray<number | undefined>): bigint {
+  let named = 0n;
+  for (const charge of charges) {
+    if (charge === undefined) continue;
+    // Anything else would lower the price, or make it something other than a
+    // number of micro-USD.
+    if (!isCharge(charge)) {
+      throw new RangeError('a charge is a whole, non-negative number of micro-USD');
+    }
+    named += BigInt(charge);
+  }
+  return named;
+}
+
+/**
+ * The price of a quote for files that are all stored: its total, or, when
+ * that is more, what is already known to be spent with it. That is every
+ * charge named for a file, plus the parts the publish charges.
+ */
+function quotePrice(quote: QuoteResponse, charges: ReadonlyArray<number | undefined>): bigint {
+  const total = quotedUsdMicros(quote);
+  const known = namedCharges(charges) + (quoteParts(quote)?.publish ?? 0n);
+  return known > total ? known : total;
+}
+
+function refuseAbove(maxUsdMicros: bigint, price: bigint): void {
+  if (price > maxUsdMicros) {
+    throw new MaxUsdExceededError({ quotedUsdMicros: price.toString(), maxUsdMicros });
+  }
+}
+
+/** A file of a publish whose files are stored one after the other. */
+export interface FileToStore {
+  /** The size of the file in bytes. */
+  readonly bytes: number;
+  /**
+   * What the gateway charged for storing it, once it is stored and the answer
+   * said so.
+   */
+  readonly chargedUsdMicros?: number | undefined;
+}
+
+/** What is known about a publish some of whose files are still to be stored. */
+export interface StoringForPublish {
+  /** A quote for the whole publish: all of its files and its record. */
+  readonly quote: QuoteResponse;
+  /** Every file of the publish, stored or not. */
+  readonly files: ReadonlyArray<FileToStore>;
+}
+
+/**
+ * What a publish comes to in total, in micro-USD, while its files are being
+ * stored. For a caller who stores several files with `uploadResumable` and
+ * publishes them in one record: hold this against the price you agreed to
+ * before every upload, and `priceAfterStoring` before the publish. The sealed
+ * helpers do both with their `maxUsdMicros`.
+ *
+ * It is what was charged so far, plus a forecast for the other files, plus
+ * what the publish charges. The forecast for a file is its share, by size, of
+ * the storage part of the quote. A file stored with no charge named, or with a
+ * charge of zero, was stored before: its answer does not say what that cost,
+ * so it counts with its forecast too. A quote that does not name its parts is
+ * shared out as a whole, and the price is then never less than its total.
+ *
+ * Throws a `PublishError` (`INVALID_QUOTE_AMOUNT`) for a quote that is not in
+ * USD or whose total is not a decimal number, and a `RangeError` for a size or
+ * a charge that is not a whole, non-negative number.
+ */
+export function priceWhileStoring(storing: StoringForPublish): bigint {
+  const { quote, files } = storing;
+  const total = quotedUsdMicros(quote);
+  const parts = quoteParts(quote);
+  const charged = namedCharges(files.map((file) => file.chargedUsdMicros));
+  let allBytes = 0n;
+  let forecastBytes = 0n;
+  for (const { bytes, chargedUsdMicros } of files) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new RangeError('the size of a file is a whole, non-negative number of bytes');
+    }
+    allBytes += BigInt(bytes);
+    if (chargedUsdMicros === undefined || chargedUsdMicros === 0) forecastBytes += BigInt(bytes);
+  }
+  const { storage, publish } = parts ?? { storage: total, publish: 0n };
+  // Rounded down: a forecast that is a fraction too high would refuse a
+  // publish that costs exactly what was agreed to.
+  const forecast = allBytes === 0n ? storage : (storage * forecastBytes) / allBytes;
+  const price = charged + forecast + publish;
+  return total > price && (parts === undefined || charged === 0n) ? total : price;
+}
+
+/** Refuse to go on when what a publish comes to exceeds the caller's cap. */
+export function enforceMaxUsdMicros(
   maxUsdMicros: bigint | undefined,
+  storing: StoringForPublish,
+): void {
+  if (maxUsdMicros !== undefined) refuseAbove(maxUsdMicros, priceWhileStoring(storing));
+}
+
+/**
+ * What storing the files cost. A charge the gateway named for a file counts
+ * as it is. A file without one, or with a charge of zero, was stored before:
+ * the answer does not say what that cost, so the storage part of the quote
+ * the uploads ran under stands in for the whole set unless the named charges
+ * already exceed it. `undefined` when that part is needed and not known.
+ */
+function storageSpent(
+  charges: ReadonlyArray<number | undefined>,
+  uploadedUnder: QuoteResponse,
+): bigint | undefined {
+  const named = namedCharges(charges);
+  if (charges.every((charge) => charge !== undefined && charge > 0)) return named;
+  const quoted = quoteParts(uploadedUnder)?.storage;
+  if (quoted === undefined) return undefined;
+  return named > quoted ? named : quoted;
+}
+
+/** What is known about a publish whose files are stored. */
+export interface StoredForPublish {
+  /** The quote the uploads ran under. */
+  readonly uploadedUnder: QuoteResponse;
+  /** The quote the publish is about to consume; the same one while it is live. */
+  readonly toConsume: QuoteResponse;
+  /** What the gateway charged for each stored file, where it said. */
+  readonly charges: ReadonlyArray<number | undefined>;
+}
+
+/**
+ * What a publish costs in total, in micro-USD, once its files are stored. For
+ * a caller who stores content with `uploadResumable` and publishes it in a
+ * second call: hold this against the price you agreed to before you publish.
+ * `publishMerkle` and the sealed helpers do so with their `maxUsdMicros`.
+ *
+ * The total of the quote about to be consumed is not the answer: storage was
+ * charged when the bytes arrived, at the price of that moment, and the publish
+ * charges only the network and service parts of its quote. So the price is what
+ * storage was charged plus those two parts. Where one of them is not known,
+ * the total of the quote stands in for the sum, and never less than what is
+ * known.
+ *
+ * Throws a `PublishError` (`INVALID_QUOTE_AMOUNT`) for a quote that is not in
+ * USD, or whose total is needed and is not a decimal number, and a
+ * `RangeError` for a charge that is not a whole, non-negative number.
+ */
+export function priceAfterStoring(stored: StoredForPublish): bigint {
+  const publish = quoteParts(stored.toConsume)?.publish;
+  const storage =
+    publish === undefined ? undefined : storageSpent(stored.charges, stored.uploadedUnder);
+  return publish === undefined || storage === undefined
+    ? quotePrice(stored.toConsume, stored.charges)
+    : storage + publish;
+}
+
+/**
+ * The quote to publish with, once the files are stored: the one the uploads
+ * ran under while its price lock is still live, a new one for the same shape
+ * when a slow upload outlived it. Either way the publish is held to the cap
+ * first (`priceAfterStoring`): the price may have moved while
+ * an upload ran, and the cap is a promise about what gets spent.
+ */
+export async function quoteToPublishWith(
+  transport: GatewayTransport,
+  stored: {
+    readonly uploadedUnder: QuoteResponse;
+    readonly input: QuoteInput;
+    readonly maxUsdMicros: bigint | undefined;
+    readonly charges: ReadonlyArray<number | undefined>;
+  },
 ): Promise<QuoteResponse> {
-  if (quoteIsFresh(quote)) return quote;
-  const fresh = await postQuote(config, input);
-  enforceMaxUsdMicros(maxUsdMicros, fresh);
-  return fresh;
+  const toConsume = quoteIsFresh(stored.uploadedUnder)
+    ? stored.uploadedUnder
+    : await requestQuote(transport, stored.input);
+  if (stored.maxUsdMicros !== undefined) {
+    const { uploadedUnder, charges } = stored;
+    refuseAbove(stored.maxUsdMicros, priceAfterStoring({ uploadedUnder, toConsume, charges }));
+  }
+  return toConsume;
 }
 
 /**
@@ -515,7 +557,7 @@ export async function refreshQuoteIfStale(
  * one path-1 signature. No Arweave, no /uploads.
  */
 export async function publishContent(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: PublishContentInput,
 ): Promise<PublishResponse> {
   if (input.signer !== undefined) assertSigner(input.signer);
@@ -523,8 +565,8 @@ export async function publishContent(
   const supersedes = resolveSupersedes(input.supersedes);
   const contentBytes = toBytes(input.content);
   // The primary `hashAlg` and any repeatable `hashAlgs` union into the item's
-  // co-hash set (dedup, default `sha2-256`); a single algorithm co-hashes
-  // exactly one entry and encodes identically to the pre-co-hash behaviour.
+  // co-hash set (dedup, default `sha2-256`); a single algorithm yields
+  // exactly one entry.
   const hashes: Record<string, Uint8Array<ArrayBuffer>> = {};
   for (const alg of resolveHashAlgs(input.hashAlg, input.hashAlgs)) {
     hashes[alg] = hashContent(contentBytes, alg);
@@ -536,7 +578,11 @@ export async function publishContent(
     ...(supersedes !== undefined ? { supersedes } : {}),
   };
   const recordBytes = await encodeRecord(record, input.signer);
-  return postPublish(config, bytesToHex(recordBytes), input.quoteId, input.idempotencyKey);
+  return submitRecord(transport, {
+    record: recordBytes,
+    quoteId: input.quoteId,
+    ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
+  });
 }
 
 // `sha2-256` and `blake2b-256` both produce 32-byte digests. Kept as a
@@ -553,7 +599,7 @@ const DIGEST_BYTE_LENGTH: Record<SupportedHashAlg, number> = {
  * `items[0].hashes`.
  */
 export async function publishPrehashed(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: PublishPrehashedInput,
 ): Promise<PublishResponse> {
   if (input.signer !== undefined) assertSigner(input.signer);
@@ -571,7 +617,7 @@ export async function publishPrehashed(
   }
   const decoded: Record<string, Uint8Array<ArrayBuffer>> = {};
   for (const [alg, hex] of present) {
-    if (!(alg in DIGEST_BYTE_LENGTH)) {
+    if (!Object.hasOwn(DIGEST_BYTE_LENGTH, alg)) {
       throw new PublishError(
         'UNSUPPORTED_HASH_ALG',
         `unsupported hash algorithm '${alg as string}' (expected 'sha2-256' or 'blake2b-256')`,
@@ -594,18 +640,11 @@ export async function publishPrehashed(
     ...(supersedes !== undefined ? { supersedes } : {}),
   };
   const recordBytes = await encodeRecord(record, input.signer);
-  return postPublish(config, bytesToHex(recordBytes), input.quoteId, input.idempotencyKey);
-}
-
-/**
- * The deterministic leaves-list upload idempotency key:
- * `"merkle1-" + sha256(leavesListBytes)[..32]`. The leaves-list encoding is
- * canonical, so the same batch always presents the same key and a
- * crash-and-retry can never double-pay its storage upload.
- */
-function merkleUploadIdempotencyKey(leavesList: Uint8Array): string {
-  const digest = bytesToHex(sha256(leavesList));
-  return `${MERKLE_UPLOAD_KEY_PREFIX}${digest.slice(0, MERKLE_UPLOAD_KEY_DIGEST_CHARS)}`;
+  return submitRecord(transport, {
+    record: recordBytes,
+    quoteId: input.quoteId,
+    ...(input.idempotencyKey !== undefined ? { idempotencyKey: input.idempotencyKey } : {}),
+  });
 }
 
 /**
@@ -616,18 +655,16 @@ function merkleUploadIdempotencyKey(leavesList: Uint8Array): string {
  * The helper owns the whole priced flow: it quotes internally from the
  * exact-width record-size estimate (the `ar://` URI exists only after the
  * upload, but an Arweave transaction id is fixed-width, so the estimate is
- * exact), enforces `maxUsdMicros`, uploads the canonical leaves-list under a
- * deterministic idempotency key derived from the leaves-list bytes (a retry
- * of the same batch never pays for its storage twice), refreshes the price
- * lock when the upload outlived it, and publishes. The response carries the
- * exact published record bytes.
+ * exact), enforces `maxUsdMicros`, uploads the canonical leaves-list,
+ * refreshes the price lock when the upload outlived it, and publishes. The
+ * response carries the exact published record bytes.
  *
  * Only `sha2-256` leaves are supported because `rfc9162-sha256` is the only
  * registered tree algorithm and its underlying hash is SHA-256 (32-byte
  * leaves).
  */
 export async function publishMerkle(
-  config: ResolvedPublishConfig,
+  transport: GatewayTransport,
   input: PublishMerkleInput,
 ): Promise<PublishMerkleResponse> {
   if (input.signer !== undefined) assertSigner(input.signer);
@@ -672,19 +709,25 @@ export async function publishMerkle(
   const quoteInput: QuoteInput = {
     recordBytes: estimateRecordBytes(shape),
     recipientCount: 0,
-    fileBytesTotal: leavesListCbor.length,
+    fileSizes: [leavesListCbor.length],
   };
-  let quote = await postQuote(config, quoteInput);
-  enforceMaxUsdMicros(maxUsdMicros, quote);
+  let quote = await requestQuote(transport, quoteInput);
+  enforceMaxUsdMicros(maxUsdMicros, { quote, files: [{ bytes: leavesListCbor.length }] });
 
-  // Upload the leaves-list to Arweave (resumable for large leaves-lists)
-  // under its deterministic content-derived idempotency key.
-  const uploadKey = merkleUploadIdempotencyKey(leavesListCbor);
-  const uri = await uploadBlob(config, leavesListCbor, uploadKey, input.chunkBytes);
+  // Upload the leaves-list to Arweave (as a chunked session when it is large).
+  const { uri, chargedUsdMicros } = await uploadResumable(transport, {
+    source: leavesListCbor,
+    ...(input.chunkBytes !== undefined ? { chunkBytes: input.chunkBytes } : {}),
+  });
 
   // A large upload can outlive the price lock; publish only against a live
-  // one, re-enforcing the cap against the refreshed price.
-  quote = await refreshQuoteIfStale(config, quote, quoteInput, maxUsdMicros);
+  // one, and only when storage plus the publish stay under the cap.
+  quote = await quoteToPublishWith(transport, {
+    uploadedUnder: quote,
+    input: quoteInput,
+    maxUsdMicros,
+    charges: [chargedUsdMicros],
+  });
 
   // Build the on-chain record with the resulting `ar://` URI.
   const merkleEntry: MerkleCommit = {
@@ -699,12 +742,10 @@ export async function publishMerkle(
     ...(supersedes !== undefined ? { supersedes } : {}),
   };
   const recordBytes = await encodeRecord(record, input.signer);
-  const published = await postPublish(
-    config,
-    bytesToHex(recordBytes),
-    quote.quote_id,
-    input.idempotencyKey,
-  );
+  const published = await submitRecord(transport, {
+    record: recordBytes,
+    quoteId: quote.quote_id,
+  });
 
   return {
     id: published.id,

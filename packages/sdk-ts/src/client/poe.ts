@@ -1,6 +1,5 @@
-// Low-level wrappers over the public mutating `/poe/*` surface. The configured
-// `baseUrl` carries the gateway version segment, so these methods append only
-// the bare resource suffix:
+// The mutating `/poe/*` surface. The configured `baseUrl` carries the gateway
+// version segment, so these methods append only the bare resource suffix:
 //
 //   POST /poe/quote           — lock a USD price for a publish
 //   POST /poe/uploads         — multipart binary upload to a backend
@@ -9,20 +8,26 @@
 //
 // Plus high-level helpers that compose the above into common flows:
 //
+//   uploadResumable({source})                      — one file of any size
 //   publishContent({content, quoteId, signer?})    — hash-only
 //   publishPrehashed({hashes, quoteId, signer?})   — caller already holds digest
 //   publishMerkle({leaves, signer?})               — internal quote + uploads + publish
 //   quotePreparedSeal / submitSealed / publishSealed — the sealed flow (`./sealed`)
+//
+// Which calls the client repeats on its own: `quote`, `uploads`, `publish` and
+// `publishBatch` send exactly one request, because each of them spends or
+// reserves something and only the caller can say whether doing it twice is
+// safe (that is what `idempotencyKey` is for; the client never makes one up).
+// The helpers repeat only the steps that cannot charge twice: a chunk, a
+// status read, a session completion, and a single-file upload whose failure
+// the gateway itself marked as passing.
 
-import { bytesToHex } from '../hex';
-import { readJson, throwIfNotOk } from './http-helpers';
-import { PartialUploadError } from './partial-upload-error';
+import { postUploads, requestQuote, submitRecord, submitRecordBatch } from './poe-wire';
 import { waitForPoe } from './poe-events';
 import {
   publishContent as publishContentImpl,
   publishMerkle as publishMerkleImpl,
   publishPrehashed as publishPrehashedImpl,
-  type ResolvedPublishConfig,
 } from './publish';
 import {
   publishSealed as publishSealedImpl,
@@ -42,10 +47,9 @@ import {
 import {
   abandonUploadSession as abandonUploadSessionImpl,
   uploadResumable as uploadResumableImpl,
-  type SingleShotUpload,
 } from './resumable-upload';
+import type { GatewayTransport } from './transport';
 import type {
-  FetchImpl,
   PoeStatusSnapshot,
   PoeWaitOptions,
   PublishBatchInput,
@@ -60,49 +64,15 @@ import type {
   QuoteResponse,
   UploadResumableInput,
   UploadResumableResult,
-  UploadSuccessEntry,
   UploadsInput,
   UploadsResponse,
 } from './types';
 
-interface ResolvedConfig {
-  readonly apiKey: string | undefined;
-  readonly baseUrl: string;
-  readonly fetch: FetchImpl;
-}
-
-function buildJsonHeaders(args: {
-  apiKey: string | undefined;
-  idempotencyKey?: string | undefined;
-}): Headers {
-  const headers = new Headers({ 'content-type': 'application/json', accept: 'application/json' });
-  if (args.apiKey !== undefined) headers.set('authorization', `Bearer ${args.apiKey}`);
-  if (args.idempotencyKey !== undefined) headers.set('idempotency-key', args.idempotencyKey);
-  return headers;
-}
-
-function buildMultipartHeaders(args: {
-  apiKey: string | undefined;
-  idempotencyKey?: string | undefined;
-}): Headers {
-  // Do NOT set content-type — the runtime emits the multipart boundary header
-  // automatically when the body is a FormData. Forcing it here would emit a
-  // boundary-less content-type that the server rejects.
-  const headers = new Headers({ accept: 'application/json' });
-  if (args.apiKey !== undefined) headers.set('authorization', `Bearer ${args.apiKey}`);
-  if (args.idempotencyKey !== undefined) headers.set('idempotency-key', args.idempotencyKey);
-  return headers;
-}
-
-function toHex(record: Uint8Array | string): string {
-  return typeof record === 'string' ? record : bytesToHex(record);
-}
-
 export class PoeNamespace {
-  private readonly config: ResolvedConfig;
+  readonly #transport: GatewayTransport;
 
-  constructor(config: ResolvedConfig) {
-    this.config = config;
+  constructor(transport: GatewayTransport) {
+    this.#transport = transport;
   }
 
   /**
@@ -119,137 +89,95 @@ export class PoeNamespace {
    * `publishContent` / `publishPrehashed` helpers). The priced helpers —
    * `publishMerkle`, `submitSealed`, `publishSealed` — quote internally from
    * an exact record-size estimate instead of taking a `quote_id`.
+   *
+   * An answer without a usable `quote_id`, `amount`, `currency` or
+   * `expires_at` rejects with `MalformedResponseError`.
    */
   async quote(input: QuoteInput): Promise<QuoteResponse> {
-    const body = {
-      record_bytes: input.recordBytes,
-      recipient_count: input.recipientCount,
-      file_bytes_total: input.fileBytesTotal,
-    };
-    const response = await this.config.fetch(`${this.config.baseUrl}/poe/quote`, {
-      method: 'POST',
-      headers: buildJsonHeaders({ apiKey: this.config.apiKey }),
-      body: JSON.stringify(body),
-    });
-    await throwIfNotOk(response);
-    return (await readJson(response)) as QuoteResponse;
+    return requestQuote(this.#transport, input);
   }
 
   /**
-   * Upload 1..32 binary files to a storage backend. Returns one entry per file
-   * — successful entries carry the `ar://` URI + content hash, failed entries
-   * carry an error code / detail so the caller can retry just the failed
-   * indices.
+   * Upload 1..32 binary files to a storage backend and return the gateway's
+   * answer as it is: one entry per file, each of one of three kinds.
    *
-   * Billing: free. The storage cost is part of the publish quote (POST
-   * /poe/quote → POST /poe/publish) and is debited once at
-   * publish time against the locked price snapshot.
+   * - `ok: true`: stored; the entry carries the `ar://` URI and content hash.
+   * - `ok: false`: refused; the entry carries an error code and detail, so
+   *   the caller can retry just the failed indices.
+   * - `accepted: true`: taken, still being stored; the entry carries an
+   *   `attempt_id` to follow until the attempt commits or is released.
+   *
+   * Billing: an upload is not free. Storage is charged when the bytes are
+   * stored; the publish that references them charges the rest.
    *
    * On HTTP-level failure (auth, rate limit, malformed request) this throws
-   * a typed `Label309HttpError` subclass. Per-file failures inside a 200
-   * response are NOT thrown by `uploads()` itself — the response body is
-   * returned verbatim so the caller can decide how to react. The
-   * higher-level helpers (`submitSealed`, `publishMerkle`) escalate any
-   * failed file to a `PartialUploadError`.
+   * a typed `Label309HttpError` subclass; an answer that is not a list of
+   * well-formed entries throws `MalformedResponseError`. Per-file outcomes
+   * inside a 200 response are NOT thrown and nothing is repeated or followed
+   * here: this is the raw call. `uploadResumable`, the sealed helpers and
+   * `publishMerkle` are the ones that follow an accepted attempt to its end
+   * and raise a refused file as `PartialUploadError`.
    */
   async uploads(input: UploadsInput): Promise<UploadsResponse> {
-    const form = new FormData();
-    form.append('target', input.target);
-    for (let idx = 0; idx < input.data.length; idx++) {
-      const bytes = input.data[idx]!;
-      // Uint8Array is a valid Blob source in every runtime that ships
-      // FormData (browser, undici, node 20+); cast through `unknown` keeps
-      // strict-mode TS happy without dragging in lib.dom.iterable.d.ts here.
-      form.append(
-        `file_${idx}`,
-        new Blob([bytes as unknown as ArrayBuffer], { type: 'application/octet-stream' }),
-        `file_${idx}.bin`,
-      );
-    }
-    const headers = buildMultipartHeaders({
-      apiKey: this.config.apiKey,
-      idempotencyKey: input.idempotencyKey,
-    });
-    const response = await this.config.fetch(`${this.config.baseUrl}/poe/uploads`, {
-      method: 'POST',
-      headers,
-      body: form,
-    });
-    await throwIfNotOk(response);
-    return (await readJson(response)) as UploadsResponse;
+    return postUploads(this.#transport, input);
   }
 
   /**
-   * Upload a single file of any size, choosing the ingress path by size.
+   * Upload a single file of any size, choosing the ingress path by size, and
+   * resolve its `ar://` URI.
    *
-   * A file at or below `threshold` (default ~48 MiB) is sent with the unchanged
-   * single-shot `uploads()` multipart call. A larger file is uploaded as a
-   * resumable, content-addressed session: the helper streams the whole-file
-   * SHA-256 once (never buffering a multi-GB file), creates a session, PUTs each
-   * chunk (several in parallel, retrying a failed chunk), then completes —
-   * polling the shared attempt endpoint when completion is accepted
-   * asynchronously. Both paths converge on one `ar://` URI.
+   * A file at or below `threshold` (default ~48 MiB) goes up in one multipart
+   * request. A larger file is uploaded as a chunked, content-addressed
+   * session: the helper streams the whole-file SHA-256 once (never buffering
+   * a multi-GB file), creates a session, PUTs each chunk (several in
+   * parallel), then completes. Either way an upload the gateway accepted but
+   * has not finished storing is followed to its end.
    *
    * The chunk size is the server's authoritative `chunk_bytes` from the create
    * response, clamped to its `max_chunk_bytes` ceiling; the client's `chunkBytes`
    * is only a request. A create-time dedup hit returns the existing URI without
-   * uploading; a `402` funding error is surfaced as a typed error.
+   * uploading.
+   *
+   * Failures that are expected to pass (a broken connection, a timeout, HTTP
+   * 408, 429 and 5xx) are retried up to `maxRetries` times per step. When they
+   * do not pass, a chunked upload rejects with a `ResumableUploadError` that
+   * names the session, which stays on the gateway with every chunk it
+   * received: call again with that `sessionId` and only the missing chunks
+   * are sent. The session is discarded only when the caller cancels or the
+   * gateway says that the session itself is over (it expired, it is unknown,
+   * or its bytes did not match the digest it was created for).
+   *
+   * A request the gateway refuses for another reason (the key, its scope, the
+   * balance, a reused idempotency key) is raised at once as its typed HTTP
+   * error, e.g. `InsufficientFundsError`, and is no verdict on the session,
+   * which stays as well. `sessionLeftBy(error)` names it for either kind of
+   * error; after a top-up, call again with it and nothing is uploaded twice,
+   * or hand it to `abandonUploadSession` when the upload will not be
+   * continued.
+   *
+   * A caller that knows the SHA-256 of the source passes it as
+   * `expectedSha256`: a source that changed since, or a session that was
+   * created for other content, is then refused before anything is sent,
+   * instead of being stored and charged.
    *
    * The `source` works in both runtimes: a `Blob`/`File` in the browser, a
    * `Uint8Array`, a filesystem path string, or a pre-adapted `ResumableSource`
-   * on the server. To resume an interrupted upload, pass the prior `sessionId`;
-   * the helper GETs its status and uploads only the missing chunks.
+   * on the server.
    */
   async uploadResumable(input: UploadResumableInput): Promise<UploadResumableResult> {
-    return uploadResumableImpl(this.config, this.singleShotUpload, input);
+    return uploadResumableImpl(this.#transport, input);
   }
 
   /**
-   * Abandon a resumable upload session (`DELETE /poe/uploads/sessions/{sid}`),
+   * Abandon a chunked upload session (`DELETE /poe/uploads/sessions/{sid}`),
    * discarding the session and any not-yet-adopted staged bytes server-side.
-   * Use it to discard an upload the user cancelled before completion. Idempotent
-   * — a session that was never created, already abandoned, or expired resolves
+   * Use it to discard an upload that will not be continued. Idempotent — a
+   * session that was never created, already abandoned, or expired resolves
    * successfully (the gateway's 404/410 is treated as already-gone).
    */
   async abandonUploadSession(sessionId: string, signal?: AbortSignal): Promise<void> {
-    return abandonUploadSessionImpl(this.config, sessionId, signal);
+    return abandonUploadSessionImpl(this.#transport, sessionId, signal);
   }
-
-  /**
-   * Upload exactly one blob via the single-shot multipart route and resolve its
-   * `ar://` URI. Backs the small-file branch of `uploadResumable`; it shares the
-   * `uploads()` wire shape but takes one blob and an optional abort signal, and
-   * surfaces a per-file failure as a `PartialUploadError` (the resumable helper
-   * promises a single resolved URI, unlike the raw `uploads()` passthrough).
-   */
-  private readonly singleShotUpload: SingleShotUpload = async ({
-    target,
-    bytes,
-    idempotencyKey,
-    signal,
-  }) => {
-    const form = new FormData();
-    form.append('target', target);
-    form.append(
-      'file_0',
-      new Blob([bytes as unknown as ArrayBuffer], { type: 'application/octet-stream' }),
-      'file_0.bin',
-    );
-    const response = await this.config.fetch(`${this.config.baseUrl}/poe/uploads`, {
-      method: 'POST',
-      headers: buildMultipartHeaders({ apiKey: this.config.apiKey, idempotencyKey }),
-      body: form,
-      ...(signal ? { signal } : {}),
-    });
-    await throwIfNotOk(response);
-    const result = (await readJson(response)) as UploadsResponse;
-    const entry = result.uploads[0];
-    if (entry === undefined || entry.ok === false) {
-      throw new PartialUploadError(result);
-    }
-    const ok = entry as UploadSuccessEntry;
-    return { uri: ok.uri, sha256: ok.sha256, bytes: ok.bytes };
-  };
 
   /**
    * Submit a single finalised canonical-CBOR record to Cardano. Caller is
@@ -260,24 +188,16 @@ export class PoeNamespace {
    * Returns 202 (`dedup_hit: false`) on freshly enqueued records, or 200
    * (`dedup_hit: true`) when the same record bytes were previously submitted
    * by this account. Dedup hits debit nothing.
+   *
+   * The request is sent once. If the answer is lost (a timeout, a dropped
+   * connection) the record may or may not have been accepted; sending the
+   * same record again is safe, because the gateway recognises the bytes.
+   * A record the gateway reports as already failed for good rejects with
+   * `PoeFailedError`; an answer without an `id` and a `status` rejects with
+   * `MalformedResponseError`.
    */
   async publish(input: PublishInput): Promise<PublishResponse> {
-    const body: { record: string; quote_id: string; signatures?: ReadonlyArray<unknown> } = {
-      record: toHex(input.record),
-      quote_id: input.quoteId,
-    };
-    if (input.signatures !== undefined) body.signatures = input.signatures;
-    const response = await this.config.fetch(`${this.config.baseUrl}/poe/publish`, {
-      method: 'POST',
-      headers: buildJsonHeaders({
-        apiKey: this.config.apiKey,
-        idempotencyKey: input.idempotencyKey,
-      }),
-      body: JSON.stringify(body),
-    });
-    await throwIfNotOk(response);
-    const parsed = (await readJson(response)) as Omit<PublishResponse, 'dedup_hit'>;
-    return { ...parsed, dedup_hit: response.status === 200 };
+    return submitRecord(this.#transport, input);
   }
 
   /**
@@ -288,23 +208,7 @@ export class PoeNamespace {
    * roll back the batch.
    */
   async publishBatch(input: PublishBatchInput): Promise<PublishBatchResponse> {
-    const body = {
-      records: input.records.map((r) => ({
-        record: toHex(r.record),
-        quote_id: r.quoteId,
-        ...(r.signatures !== undefined ? { signatures: r.signatures } : {}),
-      })),
-    };
-    const response = await this.config.fetch(`${this.config.baseUrl}/poe/publish-batch`, {
-      method: 'POST',
-      headers: buildJsonHeaders({
-        apiKey: this.config.apiKey,
-        idempotencyKey: input.idempotencyKey,
-      }),
-      body: JSON.stringify(body),
-    });
-    await throwIfNotOk(response);
-    return (await readJson(response)) as PublishBatchResponse;
+    return submitRecordBatch(this.#transport, input);
   }
 
   /**
@@ -317,17 +221,20 @@ export class PoeNamespace {
    * (status `confirming`, or `confirmed` which implies it); `'confirmed'`
    * resolves at the confirmed status. A record that reaches the terminal
    * `failed` status rejects with `PoeFailedError` (the snapshot rides on the
-   * error); an elapsed `timeoutMs` rejects with `PoeWaitTimeoutError`
-   * carrying the last snapshot seen.
+   * error); an elapsed `timeoutMs` (30 minutes unless given) rejects with
+   * `PoeWaitTimeoutError` carrying the last snapshot seen.
    *
-   * The stream is followed resiliently: dropped connections reconnect with
-   * backoff and resume from the last event id, so no status change is missed
-   * across a reconnect. Statuses are normalized to the wire lifecycle (the
-   * raw engine statuses `submitted` / `permanent_failure` surface as
+   * The stream is followed resiliently: a dropped connection, or one that has
+   * delivered nothing for 90 seconds, is replaced with backoff and resumes
+   * from the last event id, so no status change is missed across a reconnect.
+   * A failure that waiting cannot cure (a wrong URL, a certificate the
+   * platform rejects) is raised at once where the platform lets the client
+   * tell it apart. Statuses are normalized to the wire lifecycle (the raw
+   * engine statuses `submitted` / `permanent_failure` surface as
    * `confirming` / `failed`).
    */
   async wait(poeId: string, options: PoeWaitOptions): Promise<PoeStatusSnapshot> {
-    return waitForPoe(this.config, poeId, options);
+    return waitForPoe(this.#transport, poeId, options);
   }
 
   /**
@@ -337,7 +244,7 @@ export class PoeNamespace {
    * digest only.
    */
   async publishContent(input: PublishContentInput): Promise<PublishResponse> {
-    return publishContentImpl(this.config as ResolvedPublishConfig, input);
+    return publishContentImpl(this.#transport, input);
   }
 
   /**
@@ -346,83 +253,99 @@ export class PoeNamespace {
    * pipeline that proxies digests from another tool. No client-side hashing.
    */
   async publishPrehashed(input: PublishPrehashedInput): Promise<PublishResponse> {
-    return publishPrehashedImpl(this.config as ResolvedPublishConfig, input);
+    return publishPrehashedImpl(this.#transport, input);
   }
 
   /**
    * Price a prepared seal without uploading anything — the preview a UI
    * shows before the user commits to storage. The returned quote may later
-   * be passed to `submitSealed` as its optional price lock.
+   * be passed to `submitSealed`, which then treats its amount as the most it
+   * may spend.
    */
   async quotePreparedSeal(input: QuotePreparedSealInput): Promise<QuoteResponse> {
-    return quotePreparedSealImpl(this.config as ResolvedPublishConfig, input);
+    return quotePreparedSealImpl(this.#transport, input);
   }
 
   /**
    * Phase 2 of the sealed flow: submit a `PreparedSeal` produced by
    * `sealPrepare` — internal exact-size quote, price-cap check, per-item
-   * ciphertext uploads under deterministic idempotency keys, quote refresh
-   * when an upload outlived the price lock, encode (optionally sign), and
-   * publish. Rejects with `SubmitSealedError` carrying the completed
-   * `UploadReceipt`s, so a retry resumes without re-paying storage.
+   * ciphertext uploads, quote refresh when an upload outlived the price
+   * lock, price-cap check against what was charged, encode (optionally sign),
+   * and publish.
+   *
+   * Rejects with `SubmitSealedError`, which holds what the failed call had
+   * already produced: the prepared seal, the receipts of the finished
+   * uploads, the session of an upload that was cut short, and the record
+   * bytes once they existed. The retry is the same call with `uploads` (as
+   * `uploaded`), `uploadSession` and `recordBytes` of the error added: nothing
+   * is stored twice, and a record that was already assembled is published as
+   * it is, so a publish that only lost its answer is not paid for twice.
+   *
+   * The error only helps a process that is still alive. `onUploaded` hands
+   * out each receipt the moment its upload is final, so a caller can store
+   * it before anything else happens and lose nothing if the process dies.
+   * `onUploadSession` does the same for the session of an upload that travels
+   * in chunks, so that a long one goes on from the chunks already stored.
    */
   async submitSealed(input: SubmitSealedInput): Promise<SealedSubmission> {
-    return submitSealedImpl(this.config as ResolvedPublishConfig, input);
+    return submitSealedImpl(this.#transport, input);
   }
 
   /**
    * One-shot sealed publish: encrypt every item to the recipient public keys
    * (age-style sealed envelope), then run the full `submitSealed` flow —
-   * internal quote, uploads, publish. Flows that must survive a crash use
-   * the two-phase `sealPrepare` + `submitSealed` pair instead and persist
-   * the artifacts.
+   * internal quote, uploads, publish.
+   *
+   * Sealing is randomized, so calling this again after a failure would seal
+   * and store a second, different ciphertext. The retry is the same call with
+   * the error added: `publishSealed({ ...input, retry: error })`. A flow that
+   * must also survive a crash of the process persists the prepared seal first
+   * (`sealPrepare` + `preparedSealToJson`) and then calls `submitSealed`.
    *
    * The sender SHOULD include their own public key in `recipients` to
    * retain decrypt access — the SDK does NOT inject the sender silently.
    */
   async publishSealed(input: PublishSealedInput): Promise<SealedSubmission> {
-    return publishSealedImpl(this.config as ResolvedPublishConfig, input);
+    return publishSealedImpl(this.#transport, input);
   }
 
   /**
    * Price a prepared passphrase seal without uploading anything — the
    * passphrase-path twin of `quotePreparedSeal`. The returned quote may later
-   * be passed to `submitPassphraseSealed` as its optional price lock.
+   * be passed to `submitPassphraseSealed`, which then treats its amount as
+   * the most it may spend.
    */
   async quotePreparedPassphraseSeal(
     input: QuotePreparedPassphraseSealInput,
   ): Promise<QuoteResponse> {
-    return quotePreparedPassphraseSealImpl(this.config as ResolvedPublishConfig, input);
+    return quotePreparedPassphraseSealImpl(this.#transport, input);
   }
 
   /**
    * Phase 2 of the passphrase-sealed flow: submit a `PreparedPassphraseSeal`
-   * produced by `passphraseSealPrepare` — internal exact-size quote, price-cap
-   * check, per-item ciphertext uploads under deterministic idempotency keys,
-   * quote refresh when an upload outlived the price lock, encode (optionally
-   * sign), and publish. Rejects with `SubmitSealedError` carrying the completed
-   * `UploadReceipt`s, so a retry resumes without re-paying storage.
+   * produced by `passphraseSealPrepare`. Same steps, same error and same
+   * retry as `submitSealed`.
    */
   async submitPassphraseSealed(input: SubmitPassphraseSealedInput): Promise<SealedSubmission> {
-    return submitPassphraseSealedImpl(this.config as ResolvedPublishConfig, input);
+    return submitPassphraseSealedImpl(this.#transport, input);
   }
 
   /**
    * One-shot passphrase-sealed publish: seal every item under the shared
    * passphrase (Argon2id-stretched content key, no per-recipient KEM slots),
-   * then run the full `submitPassphraseSealed` flow — internal quote, uploads,
-   * publish. Flows that must survive a crash use the two-phase
-   * `passphraseSealPrepare` + `submitPassphraseSealed` pair instead.
+   * then run the full `submitPassphraseSealed` flow — internal quote,
+   * uploads, publish. Retry a failure as with `publishSealed`:
+   * `publishPassphraseSealed({ ...input, retry: error })`.
    */
   async publishPassphraseSealed(input: PublishPassphraseSealedInput): Promise<SealedSubmission> {
-    return publishPassphraseSealedImpl(this.config as ResolvedPublishConfig, input);
+    return publishPassphraseSealedImpl(this.#transport, input);
   }
 
   /**
    * Merkle batch publish: compute the RFC 9162 §2.1.1 root over N
    * caller-supplied 32-byte leaf hashes, upload the canonical leaves-list
-   * CBOR to Arweave via /uploads, bind the root + leaf_count into
-   * `merkle[0]` of an on-chain record, optionally sign, and submit.
+   * CBOR to Arweave, bind the root + leaf_count into `merkle[0]` of an
+   * on-chain record, optionally sign, and submit.
    *
    * Returns the on-chain id + tx hash + root + leaf count + the canonical
    * `ar://<tx>` URI of the leaves-list. Anyone with that URI can later
@@ -430,6 +353,6 @@ export class PoeNamespace {
    * leaf via `merkleSha2256VerifyInclusion`.
    */
   async publishMerkle(input: PublishMerkleInput): Promise<PublishMerkleResponse> {
-    return publishMerkleImpl(this.config as ResolvedPublishConfig, input);
+    return publishMerkleImpl(this.#transport, input);
   }
 }

@@ -23,11 +23,12 @@ import {
   foldSlotAcceptance,
   newSlotAcceptanceState,
 } from './slot-acceptance';
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { streamSeal } from './stream';
 import { computeSlotsHash, computeSlotsMac, itemHashesHash, slotsPayloadKey } from './transcript';
 import { eciesSealedPoeTrialDecrypt, eciesSealedPoeUnwrap } from './unwrap';
-import { eciesSealedPoeWrap, SEALED_POE_AEAD, type SealedEnvelope, type X25519Slot } from './wrap';
-import type { ItemHashes } from './transcript';
+import { SEALED_POE_AEAD, type SealedEnvelope, type X25519Slot } from './wrap';
+import type { ItemHashes } from './content-hashes';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(here, '../../tests/fixtures/sealed-poe');
@@ -66,23 +67,23 @@ function buildShadowSlotEnvelope(honestFirst: boolean): {
   const nonce = new Uint8Array(24);
   for (let i = 0; i < 24; i++) nonce[i] = (0xe0 + i) & 0xff;
 
-  const outHonest = eciesSealedPoeWrap({
-    plaintext: new Uint8Array([0x78]),
+  const outHonest = eciesSealedPoeWrapDeterministic({
+    plaintext: PLAINTEXT,
     hashes: HASHES,
     recipientPublicKeys: [pub],
     cek: honestCek,
     nonce,
     ephemeralSecrets: [new Uint8Array(32).fill(0x01)],
-    skipShuffle: true,
+    kem: 'x25519',
   });
-  const outShadow = eciesSealedPoeWrap({
-    plaintext: new Uint8Array([0x78]),
+  const outShadow = eciesSealedPoeWrapDeterministic({
+    plaintext: PLAINTEXT,
     hashes: HASHES,
     recipientPublicKeys: [pub],
     cek: shadowCek,
     nonce,
     ephemeralSecrets: [new Uint8Array(32).fill(0x02)],
-    skipShuffle: true,
+    kem: 'x25519',
   });
 
   const honestSlot = outHonest.envelope.slots[0] as X25519Slot;

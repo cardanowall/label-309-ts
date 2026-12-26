@@ -44,14 +44,18 @@ interface RecipientStringVector {
   recipient: string;
 }
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const fixturePath = path.resolve(
-  here,
-  '../../tests/fixtures/seed-derive/recipient-strings-kat.json',
+// A pasted recipient string: accepted with the key it carries, or refused.
+type PastedRecipientVector = { name: string; input: string } & (
+  { expected_kem: RecipientKem; expected_public_key_hex: string } | { expected_rejected: true }
 );
-const corpus = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
-  vectors: RecipientStringVector[];
-};
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const load = <T>(file: string): T =>
+  JSON.parse(
+    fs.readFileSync(path.resolve(here, '../../tests/fixtures/seed-derive', file), 'utf8'),
+  ) as T;
+const corpus = load<{ vectors: RecipientStringVector[] }>('recipient-strings-kat.json');
+const whiteSpace = load<{ recipient_vectors: PastedRecipientVector[] }>('seed-white-space.json');
 
 function encodeFor(kem: RecipientKem, publicKey: Uint8Array): string {
   return kem === 'x25519'
@@ -101,5 +105,16 @@ describe('age recipient codec — byte-exact KAT', () => {
     const x25519Key = hexToBytes(x25519Vector.public_key_hex);
     const unknownHrp = bech32EncodeNoLimit('xyz', x25519Key);
     expect(() => parseAgeRecipient(unknownHrp)).toThrow(/unrecognized recipient prefix/);
+  });
+
+  // seed-white-space.json: only White_Space around the string is tolerated.
+  it.each(whiteSpace.recipient_vectors)('reads a pasted recipient: $name', (vector) => {
+    if ('expected_rejected' in vector) {
+      expect(() => parseAgeRecipient(vector.input)).toThrow();
+      return;
+    }
+    const parsed = parseAgeRecipient(vector.input);
+    expect(parsed.kem).toBe(vector.expected_kem);
+    expect(bytesToHex(parsed.publicKey)).toBe(vector.expected_public_key_hex);
   });
 });

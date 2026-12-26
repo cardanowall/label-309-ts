@@ -167,7 +167,7 @@ describe('emitted reports conform to the verify-report schema invariants', () =>
       metadataCbor: encodePoeRecord(withUri),
       confirmationDepth: 42,
       blockTime: 1700000000,
-      fetchOutbound: async () => ({ status: 500, bytes: new Uint8Array(0), durationMs: 1 }),
+      fetchOutbound: async () => ({ status: 500, body: new Uint8Array(0) }),
     });
     expect(r.verdict).toBe('unverifiable');
     assertSchemaInvariants(r);

@@ -1,37 +1,50 @@
-// Shared response-handling helpers for the HTTP client namespaces (poe,
-// records, account). They parse the body, lift `X-Request-Id` /
-// `Retry-After`, and throw a typed `Label309HttpError` on non-2xx the same
-// way, so the logic lives here once.
+// Response-side helpers shared by every gateway call: the `Retry-After`
+// reading, the JSON body reading, and the mapping of a non-2xx answer onto the
+// typed `Label309HttpError` family. They live here once so every endpoint
+// treats a response the same way.
 
+import type { Label309HttpError } from './http-error';
 import { parseHttpError } from './parse-http-error';
 
-/** Parse a JSON response body; returns `null` for empty or non-JSON bodies. */
-export async function readJson(response: Response): Promise<unknown> {
-  const text = await response.text();
-  if (text.length === 0) return null;
+/** The longest wait a `Retry-After` header can ask of the client, in seconds. */
+export const MAX_RETRY_AFTER_SECONDS = 300;
+
+const RETRY_AFTER_SECONDS = /^[0-9]{1,9}$/;
+
+/**
+ * Read a `Retry-After` header as whole seconds.
+ *
+ * Only the delta-seconds form counts, written as one to nine ASCII digits and
+ * nothing else: no sign, no fraction, no surrounding whitespace, no HTTP date.
+ * Anything else yields `undefined`, so a header the client does not fully
+ * understand never stretches or shortens a wait. An accepted value is capped at
+ * {@link MAX_RETRY_AFTER_SECONDS}, which keeps a misconfigured or hostile
+ * gateway from parking the client for hours.
+ */
+export function parseRetryAfter(header: string | null): number | undefined {
+  if (header === null || !RETRY_AFTER_SECONDS.test(header)) return undefined;
+  return Math.min(Number(header), MAX_RETRY_AFTER_SECONDS);
+}
+
+/** Parse a response body as JSON; `undefined` when it is empty or not JSON. */
+export function parseJsonBody(text: string): unknown {
+  if (text.length === 0) return undefined;
   try {
-    return JSON.parse(text);
+    return JSON.parse(text) as unknown;
   } catch {
-    return null;
+    return undefined;
   }
 }
 
-/** Parse the `Retry-After` header as integer seconds; `undefined` when absent or non-numeric. */
-export function parseRetryAfter(header: string | null): number | undefined {
-  if (header === null) return undefined;
-  const parsed = Number(header);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
 /**
- * Throw the most-specific `Label309HttpError` subclass on a non-2xx
- * response (decoding the RFC 7807 body, request id, and retry-after); no-op on
- * 2xx so callers can `await throwIfNotOk(res)` before reading the success body.
+ * Build the most specific `Label309HttpError` for a non-2xx answer, decoding
+ * the RFC 7807 body and lifting the request id and `Retry-After` headers.
  */
-export async function throwIfNotOk(response: Response): Promise<void> {
-  if (response.ok) return;
-  const body = await readJson(response);
-  const requestId = response.headers.get('x-request-id') ?? undefined;
-  const retryAfterSeconds = parseRetryAfter(response.headers.get('retry-after'));
-  throw parseHttpError({ httpStatus: response.status, body, requestId, retryAfterSeconds });
+export function httpErrorFrom(status: number, headers: Headers, text: string): Label309HttpError {
+  return parseHttpError({
+    httpStatus: status,
+    body: parseJsonBody(text) ?? null,
+    requestId: headers.get('x-request-id') ?? undefined,
+    retryAfterSeconds: parseRetryAfter(headers.get('retry-after')),
+  });
 }

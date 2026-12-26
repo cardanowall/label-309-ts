@@ -1,5 +1,6 @@
 // Byte-exact known-answer test for the identity-seed codec, driven by the
-// shared conformance fixture `seed-derive/seed-encoding-kat.json`.
+// shared conformance fixtures `seed-derive/seed-encoding-kat.json` and
+// `seed-derive/seed-white-space.json`.
 //
 // The fixture pins, for each seed, the exact UPPERCASE display string encode
 // must emit and the lowercase form parse must equally accept; hex-tolerance
@@ -49,11 +50,24 @@ interface NegativeVector {
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const fixturePath = path.resolve(here, '../../tests/fixtures/seed-derive/seed-encoding-kat.json');
-const corpus = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
+const load = <T>(file: string): T =>
+  JSON.parse(
+    fs.readFileSync(path.resolve(here, '../../tests/fixtures/seed-derive', file), 'utf8'),
+  ) as T;
+const encoding = load<{
   vectors: EncodeVector[];
   parse_vectors: ParseVector[];
   negative_vectors: NegativeVector[];
+}>('seed-encoding-kat.json');
+// What counts as white space around and inside a seed, and what does not.
+const whiteSpace = load<{
+  parse_vectors: ParseVector[];
+  negative_vectors: NegativeVector[];
+}>('seed-white-space.json');
+const corpus = {
+  vectors: encoding.vectors,
+  parse_vectors: [...encoding.parse_vectors, ...whiteSpace.parse_vectors],
+  negative_vectors: [...encoding.negative_vectors, ...whiteSpace.negative_vectors],
 };
 
 describe('identity-seed codec — byte-exact KAT', () => {

@@ -20,7 +20,11 @@ describe('Layer 1 NXDOMAIN scaffold — deny-host short-circuit', () => {
       denyHosts: CONFORMANCE_DENY,
     });
     await expect(
-      wrapped('https://operator.example/anything', { method: 'GET', purpose: 'https' }),
+      wrapped(
+        'https://operator.example/anything',
+        { method: 'GET', purpose: 'arweave' },
+        () => undefined,
+      ),
     ).rejects.toBeInstanceOf(DenyHostError);
     expect(inner).not.toHaveBeenCalled();
     expect(audit).toHaveLength(1);
@@ -34,7 +38,11 @@ describe('Layer 1 NXDOMAIN scaffold — deny-host short-circuit', () => {
       denyHosts: CONFORMANCE_DENY,
     });
     await expect(
-      wrapped('https://viewer.operator.example/x', { method: 'GET', purpose: 'https' }),
+      wrapped(
+        'https://viewer.operator.example/x',
+        { method: 'GET', purpose: 'arweave' },
+        () => undefined,
+      ),
     ).rejects.toBeInstanceOf(DenyHostError);
     expect(inner).not.toHaveBeenCalled();
   });

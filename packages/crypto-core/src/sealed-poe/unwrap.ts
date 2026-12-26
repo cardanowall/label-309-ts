@@ -52,7 +52,9 @@ import {
 import { x25519Ecdh, X25519LowOrderPointError, x25519PublicKey } from '../kem/x25519';
 import { compareCt } from '../util/compare-ct';
 
-import { EciesSealedPoeError } from './errors';
+import { contentMatchesHashes, type ItemHashes } from './content-hashes';
+import { sealedEnvelopeEncodedLength, type UncheckedSlot } from './envelope-size';
+import { EciesSealedPoeError, type SealedOpenFailureReason } from './errors';
 import {
   finishSlotAcceptance,
   foldSlotAcceptance,
@@ -68,7 +70,6 @@ import {
   slotsPayloadKey,
   x25519KekSalt,
   xwingKekSalt,
-  type ItemHashes,
 } from './transcript';
 import {
   CARDANO_POE_HKDF_INFO_KEK,
@@ -79,14 +80,12 @@ import {
   type X25519Slot,
 } from './wrap';
 
-// Typed decryption outcomes — internal diagnostics for a trusted local caller.
-// An untrusted external caller MUST receive one indistinguishable generic
-// failure regardless of which of these fired.
-export type UnwrapFailureReason = 'WRONG_RECIPIENT_KEY' | 'TAMPERED_HEADER' | 'TAMPERED_CIPHERTEXT';
-
+// `matched: true` means the whole of it: a slot opened, the header held
+// together, every chunk authenticated, and the plaintext is the one the item's
+// `hashes` name. A failed open never carries plaintext.
 export type UnwrapResult =
   | { readonly matched: true; readonly plaintext: Uint8Array }
-  | { readonly matched: false; readonly reason: UnwrapFailureReason };
+  | { readonly matched: false; readonly reason: SealedOpenFailureReason };
 
 // Unified recipient key bundle. Callers hold BOTH the X25519
 // private-key chain (current + archived, for classical and rotation history)
@@ -137,24 +136,11 @@ interface UnwrapArgsCommon {
   readonly _privsAttemptedOut?: { count: number };
 }
 
-export interface UnwrapArgsSinglePriv extends UnwrapArgsCommon {
-  readonly recipientSecretKey: Uint8Array;
-}
-
-export interface UnwrapArgsMultiPriv extends UnwrapArgsCommon {
-  readonly recipientSecretKeys: ReadonlyArray<Uint8Array>;
-}
-
-// Bundle form of the multi-priv path: the caller passes both KEMs' secret
-// lists and the dispatch picks the right one from `envelope.kem`. This is the
-// surface every read-path consumer (inbox decrypt, CLI decrypt, standalone
-// recipient verifier) should use — they hold the whole identity key bundle and
-// must NOT pre-select a list or rebuild slots themselves.
-export interface UnwrapArgsBundle extends UnwrapArgsCommon {
-  readonly recipientKeyBundle: RecipientKeyBundle;
-}
-
-export type UnwrapArgs = UnwrapArgsSinglePriv | UnwrapArgsMultiPriv | UnwrapArgsBundle;
+// The keys come in one of the three forms of `RecipientSecretKeys`. Read-path
+// consumers that hold a whole identity (inbox decrypt, CLI decrypt, standalone
+// recipient verifier) pass the bundle and must NOT pre-select a list or rebuild
+// slots themselves.
+export type UnwrapArgs = UnwrapArgsCommon & RecipientSecretKeys;
 
 // Trial-decrypt-only sibling of eciesSealedPoeUnwrap. Runs the per-slot
 // acceptance (KEM + wrap-open + slots_mac) but NEVER opens the content stream
@@ -203,17 +189,66 @@ function bytesKey(bytes: Uint8Array): string {
   return s;
 }
 
-// Partitioning-oracle defence: every wire
-// length MUST be validated before any KEM/AEAD primitive is invoked, so malformed
-// records cannot probe per-slot failure ordering. Shared between
-// `eciesSealedPoeUnwrap` (single- and multi-priv) and `eciesSealedPoeTrialDecrypt`
-// to guarantee byte-identical pre-trial behaviour and to keep the dispatch
-// invariant in one place.
-function assertEnvelopeStructure(
+// The three ways a caller hands over secret keys; exactly one is supplied.
+export type RecipientSecretKeys =
+  | { readonly recipientSecretKey: Uint8Array }
+  | { readonly recipientSecretKeys: ReadonlyArray<Uint8Array> }
+  | { readonly recipientKeyBundle: RecipientKeyBundle };
+
+// The shape of the call, checked before anything is read from the record: a
+// call that names no key form, or two, or an empty flat list, is a mistake of
+// the caller and is reported as one whatever record accompanies it. (An empty
+// list inside a bundle is not: the holder simply has no key of that KEM.)
+function assertOneKeyForm(keys: object): void {
+  const forms = ['recipientSecretKey', 'recipientSecretKeys', 'recipientKeyBundle'].filter(
+    (form) => form in keys,
+  );
+  if (forms.length !== 1) {
+    throw new EciesSealedPoeError(
+      'INVALID_RECIPIENT_KEY',
+      'exactly one of recipientSecretKey / recipientSecretKeys / recipientKeyBundle MUST be supplied',
+    );
+  }
+  if ('recipientSecretKeys' in keys && (keys.recipientSecretKeys as unknown[]).length === 0) {
+    throw new EciesSealedPoeError(
+      'INVALID_RECIPIENT_KEY',
+      'recipientSecretKeys MUST be a non-empty array, got length=0',
+    );
+  }
+}
+
+// The secret keys to try against a structurally sound envelope, each checked
+// for its length. Both KEMs take a 32-byte secret (an X25519 scalar, or the
+// X-Wing seed).
+function secretKeysFor(
   envelope: SealedEnvelope,
-  multiPrivKeys?: ReadonlyArray<Uint8Array>,
-  singlePrivKey?: Uint8Array,
-): void {
+  keys: RecipientSecretKeys,
+): ReadonlyArray<Uint8Array> {
+  const secretKeys =
+    'recipientKeyBundle' in keys
+      ? selectBundleSecrets(envelope, keys.recipientKeyBundle)
+      : 'recipientSecretKeys' in keys
+        ? keys.recipientSecretKeys
+        : [keys.recipientSecretKey];
+  secretKeys.forEach((key, i) => {
+    if (!(key instanceof Uint8Array) || key.length !== X25519_SECRET_KEY_LENGTH) {
+      throw new EciesSealedPoeError(
+        'INVALID_RECIPIENT_KEY',
+        `recipient secret key ${i} MUST be exactly ${X25519_SECRET_KEY_LENGTH} bytes`,
+        { index: i },
+      );
+    }
+  });
+  return secretKeys;
+}
+
+// Partitioning-oracle defence: every identifier and every wire length is
+// validated before any KEM/AEAD primitive is invoked, so a malformed record
+// cannot probe per-slot failure ordering. The order below is pinned by the
+// shared vectors (an envelope with two faults reports the earlier one, in
+// every implementation): scheme, aead, kem, nonce, slots present, slot count,
+// total size, per-slot lengths, duplicate KEM material, slots_mac.
+function assertEnvelopeStructure(envelope: SealedEnvelope): void {
   if (envelope.scheme !== 1) {
     throw new EciesSealedPoeError(
       'UNSUPPORTED_ENVELOPE_SCHEME',
@@ -232,130 +267,78 @@ function assertEnvelopeStructure(
       `envelope.kem=${String((envelope as { kem: string }).kem)} unsupported (expected 'x25519' or 'mlkem768x25519')`,
     );
   }
-
-  // Envelope-level length pre-checks in this exact order.
-  const n = envelope.slots.length;
-  if (n < 1) {
-    throw new EciesSealedPoeError('ENC_SLOTS_EMPTY', `envelope.slots.length=${n} must be >= 1`);
-  }
-  // Resource bound: reject an envelope with more than MAX_SLOTS slots before any
-  // KEM/AEAD primitive runs, so a malformed record cannot drive unbounded
-  // per-slot work. Checked before the per-slot length loop below.
-  if (n > MAX_SLOTS) {
-    throw new EciesSealedPoeError(
-      'ENC_SLOTS_TOO_MANY',
-      `envelope.slots.length=${n} exceeds MAX_SLOTS=${MAX_SLOTS}`,
-    );
-  }
   if (envelope.nonce.length !== NONCE_LENGTH) {
     throw new EciesSealedPoeError(
       'NONCE_LENGTH_MISMATCH',
       `envelope.nonce MUST be exactly ${NONCE_LENGTH} bytes, got ${envelope.nonce.length}`,
     );
   }
+  const n = envelope.slots.length;
+  if (n < 1) {
+    throw new EciesSealedPoeError('ENC_SLOTS_EMPTY', `envelope.slots.length=${n} must be >= 1`);
+  }
+  // Resource bounds, checked before the per-slot loop below so a malformed
+  // record cannot drive unbounded per-slot work: first the slot count, then the
+  // size of the whole envelope as the record carries it.
+  if (n > MAX_SLOTS) {
+    throw new EciesSealedPoeError(
+      'ENC_SLOTS_TOO_MANY',
+      `envelope.slots.length=${n} exceeds MAX_SLOTS=${MAX_SLOTS}`,
+    );
+  }
+  const envelopeBytes = sealedEnvelopeEncodedLength(envelope);
+  if (envelopeBytes > MAX_DECODED_ENVELOPE_BYTES) {
+    throw new EciesSealedPoeError(
+      'ENC_ENVELOPE_TOO_LARGE',
+      `envelope is ${envelopeBytes} bytes; the bound is MAX_DECODED_ENVELOPE_BYTES=${MAX_DECODED_ENVELOPE_BYTES}`,
+    );
+  }
+
+  // Per-slot lengths, KEM-driven. ALL slots are validated here, before any
+  // decapsulation, so the trial-decrypt loop never observes a malformed slot.
+  const kemField = envelope.kem === 'x25519' ? 'epk' : 'kem_ct';
+  const kemFieldLength =
+    envelope.kem === 'x25519' ? X25519_PUBLIC_KEY_LENGTH : MLKEM768X25519_ENC_LENGTH;
+  const slots = envelope.slots as ReadonlyArray<UncheckedSlot>;
+  slots.forEach((slot, i) => {
+    const material = slot[kemField];
+    if (material?.length !== kemFieldLength) {
+      throw new EciesSealedPoeError(
+        envelope.kem === 'x25519' ? 'KEM_EPK_LENGTH_MISMATCH' : 'KEM_CT_LENGTH_MISMATCH',
+        `envelope.slots[${i}].${kemField} MUST be exactly ${kemFieldLength} bytes, got ${material?.length ?? 0}`,
+      );
+    }
+    if (slot.wrap?.length !== WRAP_LENGTH) {
+      throw new EciesSealedPoeError(
+        'WRAP_LENGTH_MISMATCH',
+        `envelope.slots[${i}].wrap MUST be exactly ${WRAP_LENGTH} bytes, got ${slot.wrap?.length ?? 0}`,
+      );
+    }
+  });
+
+  // Per-slot KEK uniqueness. The zero-nonce per-slot wrap is safe only because
+  // each slot draws fresh KEM randomness, so its KEK is unique; two slots
+  // sharing the same KEM material derive the same KEK and repeat a (KEK,
+  // zero-nonce) pair. The material that fixes the KEK is the `epk` (x25519) or
+  // the `kem_ct` (hybrid), both bound into the KEK salt, so a repeat of either
+  // across slots is rejected outright.
+  const seenKemMaterial = new Set<string>();
+  slots.forEach((slot, i) => {
+    const key = bytesKey(slot[kemField]!);
+    if (seenKemMaterial.has(key)) {
+      throw new EciesSealedPoeError(
+        'ENC_SLOTS_DUPLICATE_KEM_MATERIAL',
+        `envelope.slots[${i}].${kemField} duplicates an earlier slot; per-slot KEK uniqueness is violated`,
+      );
+    }
+    seenKemMaterial.add(key);
+  });
+
   if (envelope.slots_mac.length !== SLOTS_MAC_LENGTH) {
     throw new EciesSealedPoeError(
       'ENC_SLOTS_MAC_INVALID_LENGTH',
       `envelope.slots_mac MUST be exactly ${SLOTS_MAC_LENGTH} bytes, got ${envelope.slots_mac.length}`,
     );
-  }
-
-  // Per-slot length pre-checks — KEM-driven. ALL slots are validated here,
-  // before any decapsulation, so the trial-decrypt loop never observes a
-  // malformed slot (partitioning-oracle-safe ordering).
-  //
-  // Per-slot KEK uniqueness is also enforced here. The zero-nonce per-slot wrap
-  // is safe only because each slot draws fresh KEM randomness, so its KEK is
-  // unique; two slots sharing the same KEM material derive the same KEK and
-  // repeat a (KEK, zero-nonce) pair. The KEM material that fixes the KEK is the
-  // `epk` (x25519) or the `kem_ct` (hybrid) — both bound into the KEK salt — so
-  // a repeat of either across slots is rejected outright.
-  const seenKemMaterial = new Set<string>();
-  if (envelope.kem === 'x25519') {
-    for (let i = 0; i < n; i++) {
-      const slot = envelope.slots[i]!;
-      if (slot.epk.length !== X25519_PUBLIC_KEY_LENGTH) {
-        throw new EciesSealedPoeError(
-          'KEM_EPK_LENGTH_MISMATCH',
-          `envelope.slots[${i}].epk MUST be exactly ${X25519_PUBLIC_KEY_LENGTH} bytes, got ${slot.epk.length}`,
-        );
-      }
-      if (slot.wrap.length !== WRAP_LENGTH) {
-        throw new EciesSealedPoeError(
-          'WRAP_LENGTH_MISMATCH',
-          `envelope.slots[${i}].wrap MUST be exactly ${WRAP_LENGTH} bytes, got ${slot.wrap.length}`,
-        );
-      }
-      const key = bytesKey(slot.epk);
-      if (seenKemMaterial.has(key)) {
-        throw new EciesSealedPoeError(
-          'ENC_SLOTS_DUPLICATE_KEM_MATERIAL',
-          `envelope.slots[${i}].epk duplicates an earlier slot — per-slot KEK uniqueness is violated`,
-        );
-      }
-      seenKemMaterial.add(key);
-    }
-  } else {
-    for (let i = 0; i < n; i++) {
-      const slot = envelope.slots[i]!;
-      if (slot.kem_ct.length !== MLKEM768X25519_ENC_LENGTH) {
-        throw new EciesSealedPoeError(
-          'KEM_CT_LENGTH_MISMATCH',
-          `envelope.slots[${i}].kem_ct MUST be exactly ${MLKEM768X25519_ENC_LENGTH} bytes, got ${slot.kem_ct.length}`,
-        );
-      }
-      if (slot.wrap.length !== WRAP_LENGTH) {
-        throw new EciesSealedPoeError(
-          'WRAP_LENGTH_MISMATCH',
-          `envelope.slots[${i}].wrap MUST be exactly ${WRAP_LENGTH} bytes, got ${slot.wrap.length}`,
-        );
-      }
-      const key = bytesKey(slot.kem_ct);
-      if (seenKemMaterial.has(key)) {
-        throw new EciesSealedPoeError(
-          'ENC_SLOTS_DUPLICATE_KEM_MATERIAL',
-          `envelope.slots[${i}].kem_ct duplicates an earlier slot — per-slot KEK uniqueness is violated`,
-        );
-      }
-      seenKemMaterial.add(key);
-    }
-  }
-
-  // Decoded-envelope byte backstop. Every per-slot field above is validated to a
-  // fixed length, so the decoded envelope's aggregate size is determined here:
-  // nonce + slots_mac + per-slot (epk|kem_ct + wrap). Reject before any KEM/AEAD
-  // primitive when it exceeds the bound — a tighter resource cap than MAX_SLOTS
-  // for honest records, and the bound a parser that can see the decoded size
-  // enforces. (The slot-count cap above already bounds work; this is the byte
-  // backstop the verifier also pins.)
-  const perSlotBytes =
-    envelope.kem === 'x25519'
-      ? X25519_PUBLIC_KEY_LENGTH + WRAP_LENGTH
-      : MLKEM768X25519_ENC_LENGTH + WRAP_LENGTH;
-  const decodedEnvelopeBytes = NONCE_LENGTH + SLOTS_MAC_LENGTH + n * perSlotBytes;
-  if (decodedEnvelopeBytes > MAX_DECODED_ENVELOPE_BYTES) {
-    throw new EciesSealedPoeError(
-      'ENC_ENVELOPE_TOO_LARGE',
-      `decoded envelope size ${decodedEnvelopeBytes} exceeds MAX_DECODED_ENVELOPE_BYTES=${MAX_DECODED_ENVELOPE_BYTES}`,
-    );
-  }
-
-  if (multiPrivKeys !== undefined) {
-    for (let i = 0; i < multiPrivKeys.length; i++) {
-      if (multiPrivKeys[i]!.length !== X25519_SECRET_KEY_LENGTH) {
-        throw new EciesSealedPoeError(
-          'INVALID_RECIPIENT_KEY',
-          `recipientSecretKeys[${i}] MUST be exactly ${X25519_SECRET_KEY_LENGTH} bytes, got ${multiPrivKeys[i]!.length}`,
-        );
-      }
-    }
-  } else if (singlePrivKey !== undefined) {
-    if (singlePrivKey.length !== X25519_SECRET_KEY_LENGTH) {
-      throw new EciesSealedPoeError(
-        'INVALID_RECIPIENT_KEY',
-        `recipientSecretKey MUST be exactly ${X25519_SECRET_KEY_LENGTH} bytes, got ${singlePrivKey.length}`,
-      );
-    }
   }
 }
 
@@ -439,10 +422,10 @@ function tryX25519Slot(args: {
   return { ok: kemOk & opened.ok, candidate: opened.candidate };
 }
 
-// Hybrid (mlkem768x25519) per-slot recovery body. X-Wing decapsulate NEVER
-// throws on attacker wire data (ML-KEM implicit rejection), so there is no
-// try/catch and the KEM validity bit is constant 1: a wrong shared secret
-// simply yields a KEK that fails the AEAD tag. As in the classical body, the
+// Hybrid (mlkem768x25519) per-slot recovery body. X-Wing decapsulation is a
+// total function of the wire bytes (ML-KEM rejects implicitly, a small-order
+// X25519 half contributes an all-zero secret), so the KEM validity bit is
+// constant 1: a wrong shared secret simply yields a KEK that fails the AEAD tag. As in the classical body, the
 // AEAD is attempted on EVERY slot (full decapsulate + HKDF + AEAD-open) so
 // matching and non-matching slots cost the same X-Wing work.
 function tryMlkem768X25519Slot(args: {
@@ -568,97 +551,76 @@ function runPrivPass(
   };
 }
 
-// 32-byte slots-transcript hash. It depends only on the header, the slots, and
-// the item's hash claim, so it is constant across the multi-priv outer loop and
-// the per-slot trial-decrypt loop — callers compute it ONCE and re-key the HMAC
-// from each candidate CEK over this same 32-byte message.
-function slotsHashBytes(envelope: SealedEnvelope, hashes: ItemHashes): Uint8Array {
-  return computeSlotsHash({
+// Everything an open needs before the first key is tried, with the typed
+// rejections in their pinned order: the shape of the call, the item's hash
+// claim, the envelope, then the secret keys.
+interface PreparedOpen {
+  readonly secretKeys: ReadonlyArray<Uint8Array>;
+  // The 32-byte slots-transcript hash. It depends only on the header, the
+  // slots, and the item's hash claim, so it is constant across the whole scan:
+  // computed ONCE, then the HMAC is re-keyed from each candidate CEK over it.
+  readonly slotsHash: Uint8Array;
+}
+
+function prepareOpen(
+  envelope: SealedEnvelope,
+  hashes: ItemHashes,
+  keys: RecipientSecretKeys,
+): PreparedOpen {
+  assertOneKeyForm(keys);
+  const hashesHash = itemHashesHash(hashes);
+  assertEnvelopeStructure(envelope);
+  const secretKeys = secretKeysFor(envelope, keys);
+  const slotsHash = computeSlotsHash({
     aead: envelope.aead,
     kem: envelope.kem,
     nonce: envelope.nonce,
     slots: envelope.slots as ReadonlyArray<X25519Slot | Mlkem768X25519Slot>,
-    hashesHash: itemHashesHash(hashes),
+    hashesHash,
   });
+  return { secretKeys, slotsHash };
 }
 
-export function eciesSealedPoeUnwrap(args: UnwrapArgs): UnwrapResult {
-  const { envelope, ciphertext } = args;
+interface ScanInstrumentation {
+  readonly _slotsAttemptedOut?: { count: number; perPrivCounts?: number[] };
+  readonly _privsAttemptedOut?: { count: number };
+}
 
-  // Exactly-one-of validation across the three UnwrapArgs forms (single-priv,
-  // flat multi-priv, bundle). Runs before any AEAD / wire-shape work so a
-  // malformed call cannot probe per-slot AEAD timing. The bundle form resolves
-  // to a flat multi-priv list here by dispatching on `envelope.kem` — from this
-  // point the loop is identical regardless of how the caller supplied keys.
-  const hasSingle = 'recipientSecretKey' in args;
-  const hasBundle = 'recipientKeyBundle' in args;
-  const multiPrivKeys: ReadonlyArray<Uint8Array> | undefined = hasBundle
-    ? selectBundleSecrets(envelope, (args as UnwrapArgsBundle).recipientKeyBundle)
-    : 'recipientSecretKeys' in args
-      ? (args as UnwrapArgsMultiPriv).recipientSecretKeys
-      : undefined;
-  const hasMulti = multiPrivKeys !== undefined;
-  if (hasSingle === hasMulti) {
-    throw new EciesSealedPoeError(
-      'INVALID_RECIPIENT_KEY',
-      'exactly one of recipientSecretKey / recipientSecretKeys / recipientKeyBundle MUST be supplied',
-    );
-  }
-  // A bundle selecting an empty list for this KEM means the recipient holds no
-  // key of the matching kind (e.g. an archived-only identity facing a hybrid
-  // record). That is a legitimate non-match, NOT a malformed call — return a
-  // clean WRONG_RECIPIENT_KEY without invoking any KEM primitive. The flat
-  // multi-priv form keeps the "empty array is a programmer error" contract.
-  if (hasMulti && multiPrivKeys!.length === 0) {
-    if (hasBundle) {
-      return { matched: false, reason: 'WRONG_RECIPIENT_KEY' };
+type ScanResult =
+  | { readonly found: true; readonly cek: Uint8Array; readonly slotIdx: number }
+  | { readonly found: false; readonly reason: 'WRONG_RECIPIENT_KEY' | 'TAMPERED_HEADER' };
+
+// The trial-decrypt scan: outer loop over the secret keys, inner loop over the
+// slots. An empty key list (a bundle with no key of this KEM) is a plain
+// non-match that touches no KEM primitive.
+function scanSlots(
+  envelope: SealedEnvelope,
+  prepared: PreparedOpen,
+  instrumentation: ScanInstrumentation,
+): ScanResult {
+  const { secretKeys, slotsHash } = prepared;
+  const { _slotsAttemptedOut, _privsAttemptedOut } = instrumentation;
+  let anyOpened = false;
+
+  for (let k = 0; k < secretKeys.length; k++) {
+    if (_privsAttemptedOut !== undefined) {
+      _privsAttemptedOut.count = k + 1;
     }
-    throw new EciesSealedPoeError(
-      'INVALID_RECIPIENT_KEY',
-      'recipientSecretKeys MUST be a non-empty array, got length=0',
-    );
-  }
-
-  // Partitioning-oracle pre-checks; per-priv length validation happens
-  // inside `assertEnvelopeStructure`.
-  if (hasMulti) {
-    assertEnvelopeStructure(envelope, multiPrivKeys, undefined);
-  } else {
-    assertEnvelopeStructure(envelope, undefined, (args as UnwrapArgsSinglePriv).recipientSecretKey);
-  }
-
-  // The slots-transcript hash (which also digests the item's hash claim) is
-  // constant across the whole scan — compute it ONCE, then re-key the HMAC from
-  // each candidate CEK over this same 32-byte message.
-  const slotsHash = slotsHashBytes(envelope, args.hashes);
-
-  let matchedCek: Uint8Array | null = null;
-  let anyOpenedAcrossPrivs = false;
-
-  const privKeys: ReadonlyArray<Uint8Array> = hasMulti
-    ? multiPrivKeys!
-    : [(args as UnwrapArgsSinglePriv).recipientSecretKey];
-
-  for (let k = 0; k < privKeys.length; k++) {
-    if (args._privsAttemptedOut !== undefined) {
-      args._privsAttemptedOut.count = k + 1;
+    if (_slotsAttemptedOut !== undefined) {
+      _slotsAttemptedOut.count = 0;
     }
-    if (args._slotsAttemptedOut !== undefined) {
-      args._slotsAttemptedOut.count = 0;
+    const pass = runPrivPass(envelope, secretKeys[k]!, slotsHash, _slotsAttemptedOut);
+    if (_slotsAttemptedOut?.perPrivCounts !== undefined) {
+      _slotsAttemptedOut.perPrivCounts.push(_slotsAttemptedOut.count);
     }
-    const pass = runPrivPass(envelope, privKeys[k]!, slotsHash, args._slotsAttemptedOut);
-    if (args._slotsAttemptedOut?.perPrivCounts !== undefined) {
-      args._slotsAttemptedOut.perPrivCounts.push(args._slotsAttemptedOut.count);
-    }
-    anyOpenedAcrossPrivs = anyOpenedAcrossPrivs || pass.anyOpened;
+    anyOpened = anyOpened || pass.anyOpened;
     if (!pass.found) continue;
     // Two accepted slots recovering different CEKs is the commitment collision
-    // the construction fails closed on — an anomalous slot set, surfaced as the
+    // the construction fails closed on: an anomalous slot set, surfaced as the
     // generic tampered-header diagnostic.
     if (pass.cekConflict) {
-      return { matched: false, reason: 'TAMPERED_HEADER' };
+      return { found: false, reason: 'TAMPERED_HEADER' };
     }
-    matchedCek = pass.selectedCek;
     // The outer cross-priv loop short-circuits on the first priv that accepted
     // a slot. This intentionally leaks "which priv matched" → "how many key
     // rotations the recipient has performed". We accept it: trial-decrypt runs
@@ -668,31 +630,53 @@ export function eciesSealedPoeUnwrap(args: UnwrapArgs): UnwrapResult {
     // X-Wing decapsulation per slot) for EVERY archived priv on EVERY record;
     // the benefit (hiding a count the user already knows) does not justify it.
     // The inner per-slot loop IS constant across slots.
-    break;
+    return { found: true, cek: pass.selectedCek as Uint8Array, slotIdx: pass.selectedSlotIdx };
   }
 
-  if (matchedCek === null) {
-    // A slot wrap-opened somewhere but nothing passed the folded acceptance:
-    // some slot, header field, the hashes claim, or slots_mac itself was
-    // tampered. No wrap-open at all is a plain non-recipient.
-    return {
-      matched: false,
-      reason: anyOpenedAcrossPrivs ? 'TAMPERED_HEADER' : 'WRONG_RECIPIENT_KEY',
-    };
+  // A slot wrap-opened somewhere but nothing passed the folded acceptance:
+  // some slot, header field, the hashes claim, or slots_mac itself was
+  // tampered. No wrap-open at all is a plain non-recipient.
+  return { found: false, reason: anyOpened ? 'TAMPERED_HEADER' : 'WRONG_RECIPIENT_KEY' };
+}
+
+// The header half of an open, for the streaming opener: the typed rejections
+// fire from `prepareContentKeyRecovery` itself, and the scan runs when the
+// returned function is called.
+export function prepareContentKeyRecovery(
+  envelope: SealedEnvelope,
+  hashes: ItemHashes,
+  keys: RecipientSecretKeys,
+): () => ScanResult {
+  const prepared = prepareOpen(envelope, hashes, keys);
+  return () => scanSlots(envelope, prepared, {});
+}
+
+export function eciesSealedPoeUnwrap(args: UnwrapArgs): UnwrapResult {
+  const { envelope, ciphertext, hashes } = args;
+  const scan = scanSlots(envelope, prepareOpen(envelope, hashes, args), args);
+  if (!scan.found) {
+    return { matched: false, reason: scan.reason };
   }
 
   // Content opens under the derived `payload_key` in the segmented STREAM
   // format; each chunk's tag is verified before its plaintext is released.
+  let plaintext: Uint8Array;
   try {
-    const plaintext = streamOpen({
-      payloadKey: slotsPayloadKey({ cek: matchedCek, nonce: envelope.nonce }),
+    plaintext = streamOpen({
+      payloadKey: slotsPayloadKey({ cek: scan.cek, nonce: envelope.nonce }),
       ciphertext,
     });
-    return { matched: true, plaintext };
   } catch (e) {
     if (!(e instanceof StreamTamperedError)) throw e;
     return { matched: false, reason: 'TAMPERED_CIPHERTEXT' };
   }
+  // The record claims that this ciphertext holds the content `hashes` names.
+  // An authenticated plaintext that is some other content was sealed by a
+  // sender whose claim is false; it is not handed out as if it were confirmed.
+  if (!contentMatchesHashes(hashes, plaintext)) {
+    return { matched: false, reason: 'CONTENT_HASH_MISMATCH' };
+  }
+  return { matched: true, plaintext };
 }
 
 // Trial-decrypt half of the sealed-PoE unwrap algorithm:
@@ -700,60 +684,17 @@ export function eciesSealedPoeUnwrap(args: UnwrapArgs): UnwrapResult {
 // inbox-scan agent where the on-chain envelope is available but the off-chain
 // ciphertext blob is fetched lazily only when the user invokes Decrypt.
 //
-// Mirrors the multi-priv branch of `eciesSealedPoeUnwrap`: same
-// partitioning-oracle pre-checks, same per-priv inner loop with the MAC folded
-// into per-slot acceptance, same constant-across-slots invariant. Differs only
-// in the return shape: `{kind: 'match', slotIdx, cek}` instead of plaintext;
-// `{kind: 'no_match'}` for everything else (per-slot acceptance is binary, so
-// there is no distinguishable middle outcome). Cross-priv variable-time
-// short-circuit is preserved (leaks "which priv matched" → "how many
-// rotations", a documented weak ordering signal).
+// Same pre-checks in the same order as `eciesSealedPoeUnwrap`, same per-priv
+// inner loop with the MAC folded into per-slot acceptance, same
+// constant-across-slots invariant. Differs only in the return shape:
+// `{kind: 'match', slotIdx, cek}` instead of plaintext; `{kind: 'no_match'}`
+// for everything else (per-slot acceptance is binary, and a CEK conflict is
+// never a clean match). No content is read, so nothing is compared with
+// `hashes` here.
 export function eciesSealedPoeTrialDecrypt(args: TrialDecryptOnlyArgs): TrialDecryptOnlyResult {
   const { envelope } = args;
-
-  // Bundle form selects the per-KEM list from `envelope.kem`; flat form is
-  // already KEM-pre-selected. An empty bundle list for this KEM is a clean
-  // no_match (the recipient holds no key of the matching kind), whereas an
-  // empty flat list stays a programmer error.
-  const hasBundle = 'recipientKeyBundle' in args;
-  const recipientSecretKeys: ReadonlyArray<Uint8Array> = hasBundle
-    ? selectBundleSecrets(envelope, args.recipientKeyBundle)
-    : args.recipientSecretKeys;
-
-  if (recipientSecretKeys.length === 0) {
-    if (hasBundle) {
-      return { kind: 'no_match' };
-    }
-    throw new EciesSealedPoeError(
-      'INVALID_RECIPIENT_KEY',
-      'recipientSecretKeys MUST be a non-empty array, got length=0',
-    );
-  }
-  assertEnvelopeStructure(envelope, recipientSecretKeys, undefined);
-
-  const slotsHash = slotsHashBytes(envelope, args.hashes);
-
-  for (let k = 0; k < recipientSecretKeys.length; k++) {
-    if (args._privsAttemptedOut !== undefined) {
-      args._privsAttemptedOut.count = k + 1;
-    }
-    if (args._slotsAttemptedOut !== undefined) {
-      args._slotsAttemptedOut.count = 0;
-    }
-    const pass = runPrivPass(envelope, recipientSecretKeys[k]!, slotsHash, args._slotsAttemptedOut);
-    if (args._slotsAttemptedOut?.perPrivCounts !== undefined) {
-      args._slotsAttemptedOut.perPrivCounts.push(args._slotsAttemptedOut.count);
-    }
-    if (!pass.found) continue;
-    // A CEK conflict is never a clean match — fail closed.
-    if (pass.cekConflict) {
-      return { kind: 'no_match' };
-    }
-    return {
-      kind: 'match',
-      slotIdx: pass.selectedSlotIdx,
-      cek: pass.selectedCek as Uint8Array,
-    };
-  }
-  return { kind: 'no_match' };
+  const scan = scanSlots(envelope, prepareOpen(envelope, args.hashes, args), args);
+  return scan.found
+    ? { kind: 'match', slotIdx: scan.slotIdx, cek: scan.cek }
+    : { kind: 'no_match' };
 }

@@ -15,17 +15,19 @@
 // verdict `unverifiable`, because no record bytes were ever obtained and the
 // record cannot be condemned by bytes a provider fabricated.
 //
-// After the binding holds, every byte of the record body and of the
-// surrounding transaction is cryptographically committed to the requested
+// After the binding holds, every byte of the transaction body and of its
+// auxiliary data, the record included, is committed to the requested
 // transaction hash; no explorer can substitute, amend, or truncate the record
-// without producing a blake2b-256 second preimage. The chain facts the
-// binding does NOT establish — inclusion, height, depth, slot, time — stay
-// explorer-asserted.
+// without producing a blake2b-256 second preimage. Two things stay the word
+// of the explorer. The witness set is not committed to: a witness that
+// verifies is genuine, and one the explorer left out is not missed. And the
+// chain facts (inclusion, height, depth, slot, time) are not in the
+// transaction at all.
 
 import { blake2b256 } from '@cardanowall/crypto-core/hash';
 import { compareCt } from '@cardanowall/crypto-core/util';
 
-import { auxiliaryDataHashFromTxBody } from './cbor-walker';
+import { auxiliaryDataHashFromTxBody, sliceTxComponents, type TxComponents } from './cbor-walker';
 
 export type TxBindingResult =
   | { readonly ok: true }
@@ -110,4 +112,35 @@ export function bindTransactionBytes(args: {
     };
   }
   return { ok: true };
+}
+
+export type BoundTransaction =
+  | { readonly kind: 'bound'; readonly components: TxComponents }
+  /** The bytes are not a transaction at all. */
+  | { readonly kind: 'unreadable'; readonly message: string }
+  /** The bytes are a transaction, but not the requested one. */
+  | { readonly kind: 'mismatch'; readonly message: string };
+
+/**
+ * Slice raw transaction bytes and bind them to the requested hash. Nothing
+ * may be read out of a transaction before this holds.
+ */
+export function bindTransaction(txHash: string, txCbor: Uint8Array): BoundTransaction {
+  let components: TxComponents;
+  try {
+    components = sliceTxComponents(txCbor);
+  } catch (e) {
+    return {
+      kind: 'unreadable',
+      message: `the bytes are not a transaction (${e instanceof Error ? e.message : String(e)})`,
+    };
+  }
+  const binding = bindTransactionBytes({
+    requestedTxHashHex: txHash,
+    txBody: components.txBody,
+    auxiliaryData: components.auxiliaryData,
+  });
+  return binding.ok
+    ? { kind: 'bound', components }
+    : { kind: 'mismatch', message: binding.message };
 }

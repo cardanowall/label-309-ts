@@ -12,14 +12,17 @@ export default defineConfig({
     'hash/index': 'src/hash/index.ts',
     'certificate/index': 'src/certificate/index.ts',
     'identity/index': 'src/identity/index.ts',
-    'conformance/cli': 'src/conformance/cli.ts',
+    'testing/index': 'src/testing/index.ts',
+    'conformance/bin': 'src/conformance/bin.ts',
   },
   format: ['esm', 'cjs'],
   target: 'es2024',
   platform: 'neutral',
   clean: true,
   sourcemap: true,
-  splitting: false,
+  // One chunk graph for all entries: a class imported through two entries is
+  // one object, so `instanceof` holds across them.
+  splitting: true,
   treeshake: true,
   dts: {
     compilerOptions: {
@@ -36,6 +39,9 @@ export default defineConfig({
     'age-encryption',
     'hash-wasm',
     'zod',
+    // Dependencies stay imports: a copy inside this bundle would carry its own
+    // error classes, distinct from the ones the two packages export.
+    '@cardanowall/crypto-core',
+    '@cardanowall/poe-standard',
   ],
-  noExternal: ['@cardanowall/crypto-core', '@cardanowall/poe-standard'],
 });

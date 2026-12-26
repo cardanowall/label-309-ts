@@ -5,7 +5,8 @@ import { chacha20Poly1305Decrypt } from '../aead/chacha20-poly1305';
 import { hkdfSha256 } from '../kdf/hkdf';
 import { x25519Ecdh, x25519PublicKey } from '../kem/x25519';
 
-import { x25519KekSalt, type ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
+import { x25519KekSalt } from './transcript';
 import { eciesSealedPoeUnwrap } from './unwrap';
 import {
   CARDANO_POE_HKDF_INFO_KEK,
@@ -85,7 +86,7 @@ describe('sealed-poe wrap — production-path roundtrip + shuffle property', () 
   it('every recipient priv key recovers the original plaintext', () => {
     const plaintext = new TextEncoder().encode('roundtrip — production path');
     const hashes = hashesOf(plaintext);
-    const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys });
+    const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, kem: 'x25519' });
     for (const priv of recipientPrivs) {
       const result = eciesSealedPoeUnwrap({
         envelope: out.envelope,
@@ -105,7 +106,7 @@ describe('sealed-poe wrap — production-path roundtrip + shuffle property', () 
     const hashes = hashesOf(plaintext);
     const orderings = new Set<string>();
     for (let i = 0; i < 1000; i++) {
-      const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys });
+      const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys, kem: 'x25519' });
       const positions = recipientPositions(out, recipientPrivs);
       orderings.add(positions.join(','));
       if (orderings.size >= 4) break;
@@ -119,7 +120,12 @@ describe('sealed-poe wrap — production-path roundtrip + shuffle property', () 
     const hashes = hashesOf(plaintext);
     const seen = new Set<string>();
     for (let i = 0; i < 100; i++) {
-      const out = eciesSealedPoeWrap({ plaintext, hashes, recipientPublicKeys: [pub] });
+      const out = eciesSealedPoeWrap({
+        plaintext,
+        hashes,
+        recipientPublicKeys: [pub],
+        kem: 'x25519',
+      });
       seen.add(`${bytesToHex(out.envelope.nonce)}|${bytesToHex(out.envelope.slots_mac)}`);
     }
     expect(seen.size).toBe(100);

@@ -14,9 +14,9 @@ import { describe, expect, it } from 'vitest';
 import { mlkem768x25519Keygen } from '../kem/mlkem768x25519';
 import { x25519PublicKey } from '../kem/x25519';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { eciesSealedPoeTrialDecrypt, eciesSealedPoeUnwrap } from './unwrap';
-import { eciesSealedPoeWrap } from './wrap';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 function fillBytes(b: number, n: number): Uint8Array {
   const out = new Uint8Array(n);
@@ -30,14 +30,14 @@ const HASHES: ItemHashes = { 'sha2-256': sha256(PLAINTEXT) };
 describe('RecipientKeyBundle dispatch — classical envelope', () => {
   const recipientPriv = fillBytes(0x21, 32);
   const recipientPub = x25519PublicKey({ secretKey: recipientPriv });
-  const sealed = eciesSealedPoeWrap({
+  const sealed = eciesSealedPoeWrapDeterministic({
     plaintext: PLAINTEXT,
     hashes: HASHES,
     recipientPublicKeys: [recipientPub],
     cek: fillBytes(0x33, 32),
     nonce: fillBytes(0x44, 24),
     ephemeralSecrets: [fillBytes(0x55, 32)],
-    skipShuffle: true,
+    kem: 'x25519',
   });
 
   it('unwraps from bundle.x25519PrivateKeys; hybrid seeds are irrelevant', () => {
@@ -103,15 +103,14 @@ describe('RecipientKeyBundle dispatch — classical envelope', () => {
 describe('RecipientKeyBundle dispatch — hybrid envelope', () => {
   const seed = fillBytes(0x11, 32);
   const recipient = mlkem768x25519Keygen(seed);
-  const sealed = eciesSealedPoeWrap({
+  const sealed = eciesSealedPoeWrapDeterministic({
     plaintext: PLAINTEXT,
     hashes: HASHES,
     recipientPublicKeys: [recipient.publicKey],
     kem: 'mlkem768x25519',
     cek: fillBytes(0xab, 32),
     nonce: fillBytes(0xcd, 24),
-    eseeds: [fillBytes(0xe0, 64)],
-    skipShuffle: true,
+    ephemeralSecrets: [fillBytes(0xe0, 64)],
   });
 
   it('unwraps from bundle.mlkem768x25519SecretSeeds; classical privs are irrelevant', () => {

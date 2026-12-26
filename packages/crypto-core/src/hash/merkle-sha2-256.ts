@@ -30,14 +30,22 @@ const DIGEST_LENGTH = 32;
 // same `2^32 - 1`, so no legitimate tree is excluded.
 const MAX_TREE_SIZE = 0xffffffff;
 
-// Reject an out-of-range (index, treeSize) pair as a structural error. The
-// parity twins in the Python and Rust SDKs must mirror this guard so a forged
-// oversized `tree_size` is refused identically across all implementations.
+function isTreeSize(treeSize: number): boolean {
+  return Number.isSafeInteger(treeSize) && treeSize >= 1 && treeSize <= MAX_TREE_SIZE;
+}
+
+function isLeafIndex(index: number, treeSize: number): boolean {
+  return Number.isSafeInteger(index) && index >= 0 && index < treeSize;
+}
+
+// The proof builder is handed a tree it holds in memory, so an index outside
+// that tree is a caller mistake and is thrown. The verifier below answers the
+// same question with `false`: it judges numbers it was given by someone else.
 function validateTreeRange(index: number, treeSize: number, fnName: string): void {
-  if (!Number.isSafeInteger(treeSize) || treeSize < 1 || treeSize > MAX_TREE_SIZE) {
+  if (!isTreeSize(treeSize)) {
     throw new RangeError(`${fnName}: treeSize ${treeSize} out of range [1, ${MAX_TREE_SIZE}]`);
   }
-  if (!Number.isSafeInteger(index) || index < 0 || index >= treeSize) {
+  if (!isLeafIndex(index, treeSize)) {
     throw new RangeError(`${fnName}: index ${index} out of range [0, ${treeSize})`);
   }
 }
@@ -83,6 +91,11 @@ export function merkleSha2256InclusionProof(
  * the left); otherwise it is a left child (sibling on the right).
  * Both shift right by one each iteration. This handles non-power-of-2
  * sizes including the "promote a lone right subtree" cases.
+ *
+ * Verification is a predicate and never throws. A `treeSize` outside
+ * `1 .. 2^32 - 1`, an `index` outside the tree, a value that is not an
+ * integer, or an input that is not 32 bytes all answer `false`: nothing can
+ * be included at a position the tree does not have.
  */
 export function merkleSha2256VerifyInclusion(
   leaf: Uint8Array,
@@ -91,11 +104,10 @@ export function merkleSha2256VerifyInclusion(
   proof: ReadonlyArray<Uint8Array>,
   root: Uint8Array,
 ): boolean {
-  // Out-of-range (index, treeSize) is a structural error, not a "does not
-  // verify" verdict: the fold's 32-bit shift arithmetic is undefined outside
-  // the safe domain, so we refuse it rather than return a (potentially forged)
-  // boolean. Byte-shape problems below are genuine non-verification (false).
-  validateTreeRange(index, treeSize, 'merkleSha2256VerifyInclusion');
+  // The fold's 32-bit shift arithmetic is only exact inside the safe domain,
+  // so the range is settled before the first hash: outside it the answer is
+  // `false`, never a fold over truncated numbers.
+  if (!isTreeSize(treeSize) || !isLeafIndex(index, treeSize)) return false;
   if (!(leaf instanceof Uint8Array) || leaf.length !== DIGEST_LENGTH) return false;
   if (!(root instanceof Uint8Array) || root.length !== DIGEST_LENGTH) return false;
   for (let i = 0; i < proof.length; i++) {

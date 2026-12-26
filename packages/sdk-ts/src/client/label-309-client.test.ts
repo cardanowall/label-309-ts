@@ -243,7 +243,7 @@ describe('Label309Client — base_url-join parity matrix', () => {
     [
       '/poe/quote',
       {
-        call: (c) => c.poe.quote({ recordBytes: 1, recipientCount: 0, fileBytesTotal: 0 }),
+        call: (c) => c.poe.quote({ recordBytes: 1, recipientCount: 0, fileSizes: [] }),
         body: { quote_id: 'q', amount: '1', currency: 'USD', expires_at: '2026-01-01T00:00:00Z' },
       },
     ],

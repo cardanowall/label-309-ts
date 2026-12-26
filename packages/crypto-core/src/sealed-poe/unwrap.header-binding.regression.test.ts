@@ -16,9 +16,10 @@ import { describe, expect, it } from 'vitest';
 
 import { x25519PublicKey } from '../kem/x25519';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
 import { eciesSealedPoeUnwrap } from './unwrap';
 import { eciesSealedPoeWrap, type SealedEnvelope } from './wrap';
-import type { ItemHashes } from './transcript';
+import type { ItemHashes } from './content-hashes';
 
 function fillBytes(b: number, n: number): Uint8Array {
   const out = new Uint8Array(n);
@@ -31,15 +32,17 @@ const HASHES: ItemHashes = { 'sha2-256': sha256(PLAINTEXT) };
 
 function sealTwoSlots(): { out: ReturnType<typeof eciesSealedPoeWrap>; priv: Uint8Array } {
   const priv = fillBytes(0x20, 32);
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext: PLAINTEXT,
     hashes: HASHES,
     recipientPublicKeys: [
       x25519PublicKey({ secretKey: priv }),
       x25519PublicKey({ secretKey: fillBytes(0x40, 32) }),
     ],
+    cek: fillBytes(0xab, 32),
     nonce: fillBytes(0xcd, 24),
-    skipShuffle: true,
+    ephemeralSecrets: [fillBytes(0x71, 32), fillBytes(0x72, 32)],
+    kem: 'x25519',
   });
   // Sanity: the honest envelope opens cleanly.
   const clean = eciesSealedPoeUnwrap({

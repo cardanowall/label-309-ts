@@ -12,34 +12,23 @@
 // registry uses (`tags: ['Records']` on these operationIds).
 //
 // Auth is optional: chain data is public. When an API key is configured the
-// SDK forwards it as `Authorization: Bearer …` so owner-only fields
-// (currently just `account_id`) surface for the caller's own rows, and so the
-// `sealed` list filter can resolve records addressed to the caller.
+// SDK forwards it as `Authorization: Bearer …`, and the gateway then also
+// shows the caller its own rows that are not anchored yet, with the
+// owner-only fields (`account_id`, `id`) filled in.
+//
+// The feed is recipient-blind: it has no idea whom a sealed record is
+// addressed to. Finding the records one can open means listing sealed records
+// and trying to decrypt each of them locally.
 
-import { readJson, throwIfNotOk } from './http-helpers';
+import type { GatewayReply, GatewayTransport, JsonObject } from './transport';
 import type {
-  FetchImpl,
   RecordResource,
   RecordsCountInput,
   RecordsCountResponse,
+  RecordsFilter,
   RecordsListInput,
   RecordsListResponse,
 } from './types';
-
-interface ResolvedConfig {
-  readonly apiKey: string | undefined;
-  readonly baseUrl: string;
-  readonly fetch: FetchImpl;
-}
-
-function buildHeaders(apiKey: string | undefined): Headers {
-  const headers = new Headers({
-    'content-type': 'application/json',
-    accept: 'application/json',
-  });
-  if (apiKey !== undefined) headers.set('authorization', `Bearer ${apiKey}`);
-  return headers;
-}
 
 /**
  * Derive the chain tip from a record page as `max(block_height +
@@ -56,44 +45,72 @@ function deriveTipBlockHeight(records: ReadonlyArray<RecordResource>): number | 
   return tip;
 }
 
-export class RecordsNamespace {
-  private readonly config: ResolvedConfig;
+/** The narrowing filters `list` and `count` share, in the gateway's query grammar. */
+function appendFilter(params: URLSearchParams, filter: RecordsFilter): void {
+  if (filter.signer !== undefined) params.set('signer', filter.signer);
+  if (filter.scheme !== undefined) params.set('scheme', String(filter.scheme));
+  if (filter.sealed === true) params.set('sealed', 'true');
+  if (filter.fromBlock !== undefined) params.set('from_block', String(filter.fromBlock));
+  if (filter.toBlock !== undefined) params.set('to_block', String(filter.toBlock));
+  if (filter.fromTime !== undefined) params.set('from_time', filter.fromTime);
+  if (filter.toTime !== undefined) params.set('to_time', filter.toTime);
+}
 
-  constructor(config: ResolvedConfig) {
-    this.config = config;
+/**
+ * A row of a page, with the members a page is walked by: the transaction hash
+ * (a string, or an explicit `null` for a record not yet submitted in a
+ * transaction) and the two numbers the chain tip is derived from.
+ */
+function checkRecord(reply: GatewayReply, value: unknown): RecordResource {
+  const row: JsonObject = reply.asObject(value);
+  const txHash = row['tx_hash'];
+  const blockHeight = row['block_height'];
+  if (txHash !== null && typeof txHash !== 'string') throw reply.malformed();
+  if (blockHeight !== null && typeof blockHeight !== 'number') throw reply.malformed();
+  if (typeof row['num_confirmations'] !== 'number') throw reply.malformed();
+  return row as unknown as RecordResource;
+}
+
+export class RecordsNamespace {
+  readonly #transport: GatewayTransport;
+
+  constructor(transport: GatewayTransport) {
+    this.#transport = transport;
   }
 
   /**
    * List records as a paginated `RecordsListResponse` whose `data[]` entries
    * are the same `RecordResource` projection `get()` returns.
    *
-   * Pass `{ sealed: true }` to restrict the page to sealed records addressed
-   * to the authenticated caller (the gateway resolves the recipient from the
-   * bearer identity); omit it to list every record the caller may read. Page
-   * with `{ cursor: previous.next_cursor }` until `has_more` is false.
+   * The filters narrow the page and combine freely: `signer` (records carrying
+   * a verified signature of that key), `scheme`, the block and time windows,
+   * and `sealed: true`, which keeps sealed records only. "Sealed" says how a
+   * record is encrypted, not who can open it: the gateway does not know the
+   * recipients. Page with `{ cursor: previous.next_cursor }` until `has_more`
+   * is false. An answer that does not say whether more pages follow, or says
+   * so without naming the next one, is a `MalformedResponseError`: the first
+   * would end a scan early, the second would start it over.
+   *
+   * An authenticated caller also sees its own records that are still being
+   * submitted; those rows have `tx_hash: null` and carry the record's `id`.
    */
   async list(input?: RecordsListInput): Promise<RecordsListResponse> {
-    const params = new URLSearchParams();
-    if (input?.sealed === true) params.set('sealed', 'true');
-    if (input?.limit !== undefined) params.set('limit', String(input.limit));
-    if (input?.cursor !== undefined && input.cursor !== null) {
-      params.set('cursor', input.cursor);
-    }
-    const query = params.toString();
-    const url = `${this.config.baseUrl}/records${query === '' ? '' : `?${query}`}`;
-    const response = await this.config.fetch(url, {
-      method: 'GET',
-      headers: buildHeaders(this.config.apiKey),
-    });
-    await throwIfNotOk(response);
-    const page = (await readJson(response)) as RecordsListResponse;
+    const query = new URLSearchParams();
+    if (input !== undefined) appendFilter(query, input);
+    if (input?.limit !== undefined) query.set('limit', String(input.limit));
+    if (input?.cursor !== undefined && input.cursor !== null) query.set('cursor', input.cursor);
+
+    const reply = await this.#transport.request({ method: 'GET', path: '/records', query });
+    const body = reply.object();
+    const data = reply.array(body, 'data').map((row) => checkRecord(reply, row));
+    if (typeof body['has_more'] !== 'boolean') throw reply.malformed();
+    if (body['has_more'] && reply.string(body, 'next_cursor') === '') throw reply.malformed();
+    const page = { ...body, data } as unknown as RecordsListResponse;
     // A gateway that reports `tip_block_height` populates confirmation data
     // directly; otherwise derive it from the page rows so sealed-record sync
     // has a tip to compute confirmation depth against.
-    if (page.tip_block_height === undefined || page.tip_block_height === null) {
-      return { ...page, tip_block_height: deriveTipBlockHeight(page.data) };
-    }
-    return page;
+    if (typeof page.tip_block_height === 'number') return page;
+    return { ...page, tip_block_height: deriveTipBlockHeight(data) };
   }
 
   /**
@@ -110,21 +127,12 @@ export class RecordsNamespace {
    * set only.
    */
   async count(input: RecordsCountInput): Promise<RecordsCountResponse> {
-    const params = new URLSearchParams();
-    params.set('signer', input.signer);
-    if (input.scheme !== undefined) params.set('scheme', String(input.scheme));
-    if (input.sealed === true) params.set('sealed', 'true');
-    if (input.fromBlock !== undefined) params.set('from_block', String(input.fromBlock));
-    if (input.toBlock !== undefined) params.set('to_block', String(input.toBlock));
-    if (input.fromTime !== undefined) params.set('from_time', input.fromTime);
-    if (input.toTime !== undefined) params.set('to_time', input.toTime);
-    const url = `${this.config.baseUrl}/records/count?${params.toString()}`;
-    const response = await this.config.fetch(url, {
-      method: 'GET',
-      headers: buildHeaders(this.config.apiKey),
-    });
-    await throwIfNotOk(response);
-    return (await readJson(response)) as RecordsCountResponse;
+    const query = new URLSearchParams();
+    appendFilter(query, input);
+    const reply = await this.#transport.request({ method: 'GET', path: '/records/count', query });
+    const body = reply.object();
+    reply.count(body, 'count');
+    return body as unknown as RecordsCountResponse;
   }
 
   /**
@@ -133,18 +141,15 @@ export class RecordsNamespace {
    * carries inside `data[]`.
    *
    * 404 (RecordNotFoundError) on tx_hashes the indexer has not seen, OR on
-   * un-anchored rows when the caller is not their owner (oracle-safe
-   * indistinguishable response per the route's privacy invariant).
+   * un-anchored rows when the caller is not their owner (the two cases are
+   * deliberately indistinguishable, so the answer reveals nothing about
+   * records that are not public yet).
    */
   async get(txHash: string): Promise<RecordResource> {
-    const response = await this.config.fetch(
-      `${this.config.baseUrl}/records/${encodeURIComponent(txHash)}`,
-      {
-        method: 'GET',
-        headers: buildHeaders(this.config.apiKey),
-      },
-    );
-    await throwIfNotOk(response);
-    return (await readJson(response)) as RecordResource;
+    const reply = await this.#transport.request({
+      method: 'GET',
+      path: `/records/${encodeURIComponent(txHash)}`,
+    });
+    return reply.object() as unknown as RecordResource;
   }
 }

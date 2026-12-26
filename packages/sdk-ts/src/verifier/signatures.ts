@@ -1,39 +1,35 @@
-// Label 309 record-level signature verifier.
+// Record signatures.
 //
-// One verification per `record.sigs[i]`. v1 has NO per-item signature slot —
-// the only signature surface is the record-level array. Two on-wire signer-key
-// paths (mutually exclusive on the wire, enforced by the structural
-// validator as `SIG_ENTRY_KID_COSE_KEY_CONFLICT`):
+// A record carries its signatures in `sigs[]`, one detached COSE_Sign1 per
+// entry, over the canonical record body without `sigs`. The signer's Ed25519
+// key reaches the verifier on one of two paths, which exclude each other on
+// the wire:
 //
-//   Path 1 — protected-header `kid` is exactly 32 bytes (raw Ed25519 pubkey).
-//   Path 2 — `sigs[i].cose_key` is a single `cbor<COSE_Key>` byte string
-//            carrying the wallet's public key. The protected header carries a
-//            29-byte CIP-19 stake address at label `"address"`; the verifier
-//            recomputes `expected_network_header || Blake2b-224(pub)` —
-//            deriving the network byte from the CONTAINING TRANSACTION's
-//            network, never echoing the byte found in the record — and
-//            rejects on any of the 29 bytes (`WALLET_ADDRESS_MISMATCH`).
+//   1. the protected header carries the 32-byte public key as `kid`;
+//   2. the entry carries the wallet's public key as a `COSE_Key` beside the
+//      signature (`cose_key`), and the protected header carries the wallet's
+//      29-byte stake address under `"address"`. The address is recomputed
+//      from the key and from the network of the containing transaction,
+//      never from the network byte the record itself states.
 //
-// The producer's protected-header bytes are used VERBATIM as
-// `Sig_structure[1]` — never re-encoded or re-canonicalised (RFC 9052 §4.4) —
-// and the signing body is the canonical de-chunked record body with `sigs`
-// removed; both rules are enforced by `coseSign1Label309Verify` in
-// `@cardanowall/crypto-core/cose`. Ed25519 verification is strict per
-// RFC 8032 §5.1.7 (canonical R/S, low-order rejection, no cofactor
-// multiplication).
+// Each entry is judged in this order, and the first finding decides:
 //
-// Record signatures are OPTIONAL: a public hash-only PoE remains valid even
-// when every signature entry is unverifiable (SIGNATURE_UNSUPPORTED, info).
-// Every `unsupported` per-signature verdict puts SIGNATURE_UNSUPPORTED (info)
-// at ['sigs', i] EXACTLY ONCE: the structural validator contributes the same
-// issue for UNREGISTERED algorithms, while a registered-but-unimplemented
-// algorithm is only detected here, so this pass emits idempotently against
-// the sink. Error-class failures (SIGNATURE_INVALID, SIGNER_KEY_UNRESOLVED,
-// WALLET_ADDRESS_MISMATCH, MALFORMED_SIG_COSE_SIGN1) raise issues into the
-// run's sink and fail the record.
+//   * a `cose_key` that holds private key material is a compromised key,
+//     whatever algorithm the signature names (SIG_PRIVATE_KEY_LEAKED);
+//   * an algorithm other than EdDSA (-8) or Ed25519 (-19) is not judged at
+//     all: the entry is `unsupported`, and no key is looked for;
+//   * the key must be found on one of the two paths (SIGNER_KEY_UNRESOLVED);
+//   * the signature must verify, strictly (RFC 8032 section 5.1.7), over the
+//     protected header bytes exactly as the producer wrote them;
+//   * on path 2 the address must be the one the key gives.
+//
+// Signatures are optional. An entry this verifier cannot judge is reported
+// once as SIGNATURE_UNSUPPORTED (info) and takes nothing from the record; an
+// entry it can judge and finds wrong fails the record.
 
 import {
-  encodeRecordBodyForSigning,
+  coseKeyHoldsPrivateMaterial,
+  encodeSignedRecordBody,
   type PoeRecord,
   type SigEntry,
 } from '@cardanowall/poe-standard';
@@ -50,15 +46,13 @@ import { bytesToHex } from '../hex';
 import type { IssueSink } from './issues';
 import type { SignatureFailureReason, VerifyRecordSignature } from './types';
 
-// v1 wallet-path constraint: stake (reward) addresses only. The 29-byte
-// CIP-19 layout is `network_header_byte || Blake2b-224(stake_vk)`; stake
-// network bytes: mainnet = 0xe1, testnet = 0xe0 (preprod and preview share
-// the testnet header).
+// The wallet path binds to stake (reward) addresses only: one header byte for
+// the network (mainnet 0xe1, every test network 0xe0), then the Blake2b-224
+// hash of the stake verification key.
 const CARDANO_MAINNET_STAKE_NETWORK_BYTE = 0xe1;
 const CARDANO_PREPROD_STAKE_NETWORK_BYTE = 0xe0;
 const CARDANO_STAKE_ADDRESS_LENGTH = 29;
 const ED25519_PUBLIC_KEY_LENGTH = 32;
-const BLAKE2B_224_LENGTH = 28;
 
 export interface VerifyRecordSignaturesArgs {
   readonly record: PoeRecord;
@@ -67,48 +61,47 @@ export interface VerifyRecordSignaturesArgs {
 }
 
 export function verifyRecordSignatures(args: VerifyRecordSignaturesArgs): VerifyRecordSignature[] {
-  const { record } = args;
-  // The signed payload is canonical-CBOR(record_body), where record_body =
-  // record minus `sigs`. The encoder helper keeps the wire shape and key sort
-  // in lockstep with producer-side signing.
-  const recordBodyCbor = encodeRecordBodyForSigning(record);
-  const list = record.sigs ?? [];
-  const out: VerifyRecordSignature[] = [];
-  for (let i = 0; i < list.length; i++) {
-    const result = verifyOneSig(i, list[i]!, recordBodyCbor, args.cardanoNetwork);
-    out.push(result);
-    if (result.verdict === 'invalid' || result.verdict === 'unresolved') {
-      args.issues.add(
+  const { record, issues } = args;
+  // Judges nothing: the record was validated under this verifier's own options.
+  const recordBodyCbor = encodeSignedRecordBody(record);
+  return (record.sigs ?? []).map((entry, i) => {
+    const result = verifyOneSig(i, entry, recordBodyCbor, args.cardanoNetwork);
+    if (result.reason === 'SIG_PRIVATE_KEY_LEAKED') {
+      // The structural validator reports the same fact at the same place.
+      issues.addOnce(
+        'SIG_PRIVATE_KEY_LEAKED',
+        ['sigs', i, 'cose_key'],
+        'the cose_key of the entry holds private key material: the key is compromised, and its signature proves nothing',
+      );
+    } else if (result.verdict === 'invalid' || result.verdict === 'unresolved') {
+      issues.add(
         result.reason ?? 'SIGNATURE_INVALID',
         ['sigs', i],
         signatureFailureMessage(result),
       );
     } else if (result.verdict === 'unsupported') {
-      // An unsupported entry MUST surface as exactly one SIGNATURE_UNSUPPORTED
-      // (info) at ['sigs', i]. The idempotent add covers both ways an entry
-      // gets here: an UNREGISTERED algorithm (the structural validator already
-      // contributed the identical issue) and a registered algorithm this
-      // verifier does not implement (only this pass detects it).
-      args.issues.addOnce(
+      // Once per entry: the structural validator says the same about an
+      // algorithm outside the registry.
+      issues.addOnce(
         'SIGNATURE_UNSUPPORTED',
         ['sigs', i],
-        'the COSE_Sign1 signature algorithm is not implemented by this verifier; the entry is unsupported, not invalid',
+        'the signature algorithm of the entry is not one this verifier checks; the entry is unsupported, not invalid',
       );
     }
-  }
-  return out;
+    return result;
+  });
 }
 
 function signatureFailureMessage(result: VerifyRecordSignature): string {
   switch (result.reason) {
     case 'MALFORMED_SIG_COSE_SIGN1':
-      return 'the cose_sign1 blob is not a verifiable detached COSE_Sign1';
+      return 'the cose_sign1 of the entry is not a detached COSE_Sign1 that can be verified';
     case 'SIGNER_KEY_UNRESOLVED':
-      return 'neither key-resolution path yielded a 32-byte Ed25519 public key';
+      return 'neither the protected kid nor a cose_key gives a 32-byte Ed25519 public key';
     case 'WALLET_ADDRESS_MISMATCH':
-      return 'the wallet-path protected-header address does not equal the recomputed network_header || Blake2b-224(pubkey)';
+      return 'the address in the protected header is not the stake address of the key on this network';
     default:
-      return 'strict Ed25519 verification failed against the resolved public key';
+      return 'the signature does not verify under the key of the entry';
   }
 }
 
@@ -118,6 +111,10 @@ function verifyOneSig(
   recordBodyCbor: Uint8Array,
   cardanoNetwork: 'mainnet' | 'preprod',
 ): VerifyRecordSignature {
+  if (entry.cose_key !== undefined && coseKeyHoldsPrivateMaterial(entry.cose_key)) {
+    return { index, verdict: 'invalid', reason: 'SIG_PRIVATE_KEY_LEAKED' };
+  }
+
   const coseBytes = entry.cose_sign1;
   let cose: CoseSign1Decoded;
   try {
@@ -126,62 +123,40 @@ function verifyOneSig(
     return { index, verdict: 'invalid', reason: 'MALFORMED_SIG_COSE_SIGN1' };
   }
 
-  // Resolve the signer's 32-byte Ed25519 pubkey (path 1 vs path 2).
+  // An algorithm this verifier does not check says nothing about the entry,
+  // and nothing about its key either: no key is looked for.
+  const alg = cose.protectedHeader.get(1) as unknown;
+  if (alg !== -8 && alg !== -19) {
+    return { index, verdict: 'unsupported', reason: 'SIGNATURE_UNSUPPORTED' };
+  }
+
   const resolved = resolveSignerKey(cose, entry);
   if (resolved.kind === 'unresolved') {
     return { index, verdict: 'unresolved', reason: 'SIGNER_KEY_UNRESOLVED' };
   }
   const { pub, signerType } = resolved;
+  const signer = { index, signerType, signerPub: bytesToHex(pub) };
 
-  // Strict Ed25519 verify; Sig_structure[1] is the producer's protected bytes
-  // verbatim.
   const verifyResult = coseSign1Label309Verify({
     message: coseBytes,
     detachedRecordBodyCbor: recordBodyCbor,
     expectedSignerKey: pub,
   });
-
   if (!verifyResult.ok) {
     const reason = mapVerifyError(verifyResult.error.code);
-    if (reason === 'SIGNATURE_UNSUPPORTED') {
-      return {
-        index,
-        verdict: 'unsupported',
-        signerType,
-        signerPub: bytesToHex(pub),
-        reason,
-      };
-    }
     return {
-      index,
-      verdict: 'invalid',
-      signerType,
-      signerPub: bytesToHex(pub),
+      ...signer,
+      verdict: reason === 'SIGNATURE_UNSUPPORTED' ? 'unsupported' : 'invalid',
       reason,
     };
   }
 
-  // Path-2 wallet `address` ↔ `cose_key` binding. Path-1 entries skip this
-  // check entirely.
-  if (signerType === 'wallet-inline-key') {
-    const addressOk = checkWalletAddressBinding(cose, pub, cardanoNetwork);
-    if (!addressOk) {
-      return {
-        index,
-        verdict: 'invalid',
-        signerType,
-        signerPub: bytesToHex(pub),
-        reason: 'WALLET_ADDRESS_MISMATCH',
-      };
-    }
+  // The signature alone proves that the key signed the record. That the key
+  // belongs to the address the wallet states is a second claim.
+  if (signerType === 'wallet-inline-key' && !checkWalletAddressBinding(cose, pub, cardanoNetwork)) {
+    return { ...signer, verdict: 'invalid', reason: 'WALLET_ADDRESS_MISMATCH' };
   }
-
-  return {
-    index,
-    verdict: 'valid',
-    signerType,
-    signerPub: bytesToHex(pub),
-  };
+  return { ...signer, verdict: 'valid' };
 }
 
 interface ResolvedPathOne {
@@ -197,9 +172,9 @@ interface ResolvedPathTwo {
 type ResolvedKey = ResolvedPathOne | ResolvedPathTwo | { readonly kind: 'unresolved' };
 
 function resolveSignerKey(cose: CoseSign1Decoded, entry: SigEntry): ResolvedKey {
-  // Path 1 — protected-header label 4 (`kid`) as the 32-byte raw Ed25519
-  // pubkey. Unprotected-header `kid` values are NEVER consulted: they sit
-  // outside the COSE integrity envelope and an attacker could rewrite them.
+  // Path 1: the `kid` of the protected header is the 32-byte public key. A
+  // `kid` in the unprotected header is never read: nothing signs it, so
+  // anyone could have rewritten it.
   const protectedKid = cose.protectedHeader.get(4) as unknown;
   if (
     protectedKid instanceof Uint8Array &&
@@ -212,7 +187,8 @@ function resolveSignerKey(cose: CoseSign1Decoded, entry: SigEntry): ResolvedKey 
       signerType: 'in-signature-kid',
     };
   }
-  // Path 2 — a single `cbor<COSE_Key>` byte string carrying the wallet pubkey.
+  // Path 2: the entry carries the wallet's public key as a COSE_Key. The
+  // parser refuses a key that names an algorithm other than EdDSA.
   if (entry.cose_key !== undefined) {
     const pub = parseCoseKeyEd25519(entry.cose_key);
     if (pub !== null && pub.length === ED25519_PUBLIC_KEY_LENGTH) {
@@ -238,11 +214,9 @@ function mapVerifyError(code: string): SignatureFailureReason {
   }
 }
 
-// Recompute the 29-byte stake address from the resolved Ed25519 pubkey and
-// compare it byte-exact (constant-time) to the path-2 protected-header
-// `address` field. The wallet path binds to stake (reward) addresses only in
-// v1 — base/enterprise/pointer/payment addresses fail the equality check
-// against the recomputed 29-byte stake address.
+// Whether the `address` of the protected header is the stake address the key
+// gives on this network. Any other kind of address (base, enterprise,
+// pointer) is not 29 bytes of this form and fails the comparison.
 function checkWalletAddressBinding(
   cose: CoseSign1Decoded,
   pub: Uint8Array,
@@ -254,16 +228,11 @@ function checkWalletAddressBinding(
       : CARDANO_MAINNET_STAKE_NETWORK_BYTE;
   const rawAddress = cose.protectedHeader.get('address') as unknown;
   if (!(rawAddress instanceof Uint8Array)) {
-    // `address` is REQUIRED on the wallet path: a wallet signature without an
-    // address claim cannot be safely surfaced as wallet-bound.
+    // A wallet signature without an address claims nothing to bind.
     return false;
   }
   if (rawAddress.length !== CARDANO_STAKE_ADDRESS_LENGTH) return false;
   const stakeKeyHash = blake2b224(pub);
-  if (stakeKeyHash.length !== BLAKE2B_224_LENGTH) {
-    // Defensive guard — `blake2b224` is byte-pinned to 28 bytes.
-    return false;
-  }
   const derived = new Uint8Array(CARDANO_STAKE_ADDRESS_LENGTH);
   derived[0] = networkByte;
   derived.set(stakeKeyHash, 1);

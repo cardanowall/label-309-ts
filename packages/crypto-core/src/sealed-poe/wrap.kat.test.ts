@@ -5,9 +5,18 @@ import { fileURLToPath } from 'node:url';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { describe, expect, it } from 'vitest';
 
+import { eciesSealedPoeWrapDeterministic } from '../testing';
+
+import type { ItemHashes } from './content-hashes';
 import { EciesSealedPoeError, type EciesSealedPoeErrorCode } from './errors';
-import { eciesSealedPoeWrap, SEALED_POE_AEAD, type X25519Slot } from './wrap';
-import type { ItemHashes } from './transcript';
+import {
+  eciesSealedPoeWrap,
+  SEALED_POE_AEAD,
+  type FixedSealSecrets,
+  type SealedKem,
+  type WrapArgs,
+  type X25519Slot,
+} from './wrap';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixturesDir = path.resolve(here, '../../tests/fixtures/sealed-poe');
@@ -71,14 +80,14 @@ function checkPositive(corpus: WrapPositiveCorpus): void {
   const nonce = hexToBytes(vector.nonce_hex);
   const plaintext = hexToBytes(vector.plaintext_hex);
 
-  const out = eciesSealedPoeWrap({
+  const out = eciesSealedPoeWrapDeterministic({
     plaintext,
     hashes: hashesFromHex(vector.hashes),
     recipientPublicKeys,
     cek,
     nonce,
     ephemeralSecrets,
-    skipShuffle: true,
+    kem: 'x25519',
   });
 
   expect(out.envelope.scheme).toBe(1);
@@ -121,83 +130,98 @@ describe('sealed-poe wrap — N=32 recipients', () => {
   });
 });
 
-// Wrap-input validation errors are construction-only codes whose calling
-// conventions differ per SDK, so they are pinned with direct cases here rather
-// than a shared byte corpus. Each case supplies an otherwise-valid input set
-// and breaks exactly one argument.
-describe('sealed-poe wrap — input-validation EciesSealedPoeError codes', () => {
+// What sealing refuses, one broken argument at a time. The fixed secrets exist
+// only on the function that reproduces vectors, so their checks are driven
+// through it.
+describe('sealed-poe wrap: refused arguments', () => {
   const fillBytes = (b: number, n: number): Uint8Array => new Uint8Array(n).fill(b & 0xff);
   const validPub = fillBytes(0x42, 32);
   const plaintext = new TextEncoder().encode('wrap validation');
   const hashes: ItemHashes = { 'sha2-256': sha256(plaintext) };
+  const valid: WrapArgs & FixedSealSecrets = {
+    plaintext,
+    hashes,
+    recipientPublicKeys: [validPub],
+    kem: 'x25519',
+    cek: fillBytes(0x01, 32),
+    nonce: fillBytes(0x02, 24),
+    ephemeralSecrets: [fillBytes(0x03, 32)],
+  };
 
   const cases: Array<{
     name: string;
-    args: Partial<Parameters<typeof eciesSealedPoeWrap>[0]>;
+    args: Partial<WrapArgs & FixedSealSecrets>;
     expected: EciesSealedPoeErrorCode;
+    index?: number;
   }> = [
     {
+      name: 'a kem outside the registry',
+      args: { kem: 'p256' as SealedKem },
+      expected: 'UNSUPPORTED_KEM_ALG',
+    },
+    {
       name: 'zero recipients',
-      args: { recipientPublicKeys: [] },
+      args: { recipientPublicKeys: [], ephemeralSecrets: [] },
       expected: 'ENC_SLOTS_EMPTY',
     },
     {
-      name: '31-byte recipient public key',
-      args: { recipientPublicKeys: [fillBytes(0x42, 31)] },
-      expected: 'KEM_EPK_LENGTH_MISMATCH',
+      name: 'a 31-byte recipient public key, second in the list',
+      args: {
+        recipientPublicKeys: [validPub, fillBytes(0x42, 31)],
+        ephemeralSecrets: [fillBytes(0x03, 32), fillBytes(0x04, 32)],
+      },
+      expected: 'INVALID_RECIPIENT_KEY',
+      index: 1,
     },
     {
-      name: '31-byte cek',
-      args: { recipientPublicKeys: [validPub], cek: fillBytes(0x01, 31) },
-      expected: 'INVALID_CEK_LENGTH',
+      name: 'a small-order recipient public key',
+      args: { recipientPublicKeys: [new Uint8Array(32)] },
+      expected: 'INVALID_RECIPIENT_KEY',
+      index: 0,
     },
+    { name: 'a 31-byte cek', args: { cek: fillBytes(0x01, 31) }, expected: 'INVALID_CEK_LENGTH' },
     {
-      name: '23-byte nonce',
-      args: { recipientPublicKeys: [validPub], nonce: fillBytes(0x01, 23) },
+      name: 'a 23-byte nonce',
+      args: { nonce: fillBytes(0x01, 23) },
       expected: 'NONCE_LENGTH_MISMATCH',
     },
     {
-      name: '31-byte ephemeral secret',
-      args: { recipientPublicKeys: [validPub], ephemeralSecrets: [fillBytes(0x01, 31)] },
+      name: 'a 31-byte ephemeral secret',
+      args: { ephemeralSecrets: [fillBytes(0x01, 31)] },
       expected: 'INVALID_EPHEMERAL_SECRET_LENGTH',
     },
     {
-      name: 'ephemeral-secret count mismatch',
-      args: {
-        recipientPublicKeys: [validPub],
-        ephemeralSecrets: [fillBytes(0x01, 32), fillBytes(0x02, 32)],
-      },
+      name: 'more ephemeral secrets than recipients',
+      args: { ephemeralSecrets: [fillBytes(0x01, 32), fillBytes(0x02, 32)] },
       expected: 'EPHEMERAL_SECRETS_COUNT_MISMATCH',
     },
+    { name: 'an empty hashes map', args: { hashes: {} }, expected: 'ENC_REQUIRES_CONTENT_HASH' },
     {
-      name: 'eseeds supplied for the x25519 path',
-      args: { recipientPublicKeys: [validPub], eseeds: [fillBytes(0x01, 64)] },
-      expected: 'EPHEMERAL_SECRETS_COUNT_MISMATCH',
-    },
-    {
-      name: 'empty hashes map',
-      args: { recipientPublicKeys: [validPub], hashes: {} },
-      expected: 'ENC_REQUIRES_CONTENT_HASH',
+      name: 'hashes of other content',
+      args: { hashes: { 'sha2-256': sha256(new Uint8Array(1)) } },
+      expected: 'CONTENT_HASH_MISMATCH',
     },
   ];
 
-  for (const { name, args, expected } of cases) {
-    it(`raises EciesSealedPoeError code=${expected} for ${name}`, () => {
-      try {
-        eciesSealedPoeWrap({
-          plaintext,
-          hashes,
-          recipientPublicKeys: [validPub],
-          skipShuffle: true,
-          ...args,
-        });
-        throw new Error(`${name}: expected EciesSealedPoeError, got success`);
-      } catch (err) {
-        expect(err).toBeInstanceOf(EciesSealedPoeError);
-        if (err instanceof EciesSealedPoeError) {
-          expect(err.code).toBe(expected);
-        }
-      }
-    });
-  }
+  it.each(cases)('$name: $expected', ({ args, expected, index }) => {
+    let thrown: unknown;
+    try {
+      eciesSealedPoeWrapDeterministic({ ...valid, ...args });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(EciesSealedPoeError);
+    expect(thrown).toMatchObject({ code: expected, index });
+  });
+
+  it('the public function refuses the same recipient keys, with the index', () => {
+    expect(() =>
+      eciesSealedPoeWrap({
+        plaintext,
+        hashes,
+        recipientPublicKeys: [validPub, validPub, fillBytes(0x42, 33)],
+        kem: 'x25519',
+      }),
+    ).toThrow(expect.objectContaining({ code: 'INVALID_RECIPIENT_KEY', index: 2 }));
+  });
 });

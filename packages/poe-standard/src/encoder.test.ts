@@ -2,10 +2,14 @@
 // absent from the record are absent from the wire, the signing body removes
 // exactly `sigs`, and `validatePoeRecord(encodePoeRecord(R))` round-trips.
 
-import { decodeCanonicalCbor } from '@cardanowall/crypto-core/cbor';
+import {
+  decodeCanonicalCbor,
+  encodeCanonicalCbor,
+  type CanonicalCborValue,
+} from '@cardanowall/crypto-core/cbor';
 import { describe, expect, it } from 'vitest';
 
-import { encodePoeRecord, encodeRecordBodyForSigning } from './encoder';
+import { encodePoeRecord, encodeRecordBodyForSigning, InvalidRecordError } from './encoder';
 import type { PoeRecord } from './schema';
 import { validatePoeRecord } from './validator';
 
@@ -105,6 +109,39 @@ describe('encodePoeRecord', () => {
     const decoded = decodeCanonicalCbor(encodePoeRecord(record)) as Record<string, unknown>;
     expect(decoded['x-note']).toBe('kept');
     expect(decoded['x-meta']).toEqual({ a: 1, bb: 2 });
+  });
+
+  it('re-encodes a validated record to its own bytes, whatever its extensions hold', () => {
+    // Integer keys of either sign, a boolean beside the integer it resembles, and
+    // the names an object inherits: each is an ordinary entry on the wire.
+    const extension = new Map<CanonicalCborValue, CanonicalCborValue>([
+      [24, 'a'],
+      [-1, 'b'],
+      [0, 'c'],
+      [false, 'd'],
+      ['__proto__', new Map([['__proto__', 1]])],
+      ['constructor', null],
+    ]);
+    const published = encodeCanonicalCbor(
+      new Map<CanonicalCborValue, CanonicalCborValue>([
+        ['v', 1],
+        ['items', [{ hashes: { 'sha2-256': bytes(32) } }]],
+        ['x-data', extension],
+        ['x-proto', new Map([['__proto__', 'kept']])],
+      ]),
+    );
+    const result = validatePoeRecord(published);
+    expect(result.valid).toBe(true);
+    if (!result.valid) return;
+    expect(bytesToHex(encodePoeRecord(result.record))).toBe(bytesToHex(published));
+    expect(bytesToHex(encodeRecordBodyForSigning(result.record))).toBe(bytesToHex(published));
+  });
+
+  it('refuses an extension nested past what the decoder reads back', () => {
+    let deep: CanonicalCborValue = 0;
+    for (let level = 0; level < 100_000; level++) deep = [deep];
+    const record = { ...minimalRecord(), 'x-deep': deep } as unknown as PoeRecord;
+    expect(() => encodePoeRecord(record)).toThrow(InvalidRecordError);
   });
 });
 

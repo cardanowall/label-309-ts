@@ -5,6 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { AccountInArrearsError } from './account-in-arrears-error';
 import { BatchEmptyError } from './batch-empty-error';
 import { BatchTooLargeError } from './batch-too-large-error';
 import { ForbiddenError } from './forbidden-error';
@@ -39,6 +40,18 @@ function problemBody(overrides: Record<string, unknown>): Record<string, unknown
 }
 
 describe('Label309HttpError envelope projection', () => {
+  it('takes the status from the response and not from the body', () => {
+    // A proxy answered 503 with the document of a refusal: the request may be
+    // repeated, and a caller that saw 422 would give it up for good.
+    const body = problemBody({ status: 422 });
+    const err = parseHttpError({ httpStatus: 503, body });
+    expect(err.httpStatus).toBe(503);
+    expect(err.problem.status).toBe(503);
+
+    const bare = parseHttpError({ httpStatus: 503, body: { title: 'Down', status: 422 } });
+    expect(bare.code).toBe('http-503');
+  });
+
   it('preserves the verbatim problem document and projects canonical fields', () => {
     const body = problemBody({
       type: 'https://cardanowall.com/problems/insufficient-funds',
@@ -155,6 +168,25 @@ describe('parseHttpError dispatch by code', () => {
     const typed = err as InsufficientFundsError;
     expect(typed.balanceUsdMicros).toBe(50_000n);
     expect(typed.requiredUsdMicros).toBe(180_000n);
+    expect(typed.topUpUrl).toBe('/billing/top-up');
+  });
+
+  it('account-in-arrears → AccountInArrearsError with the negative balance, not a funding shortfall', () => {
+    const err = parseHttpError({
+      httpStatus: 402,
+      body: problemBody({
+        code: 'account-in-arrears',
+        status: 402,
+        balance_usd_micros: '-1250000',
+        top_up_url: '/billing/top-up',
+      }),
+    });
+    expect(err).toBeInstanceOf(AccountInArrearsError);
+    // Arrears blocks every publish, so it must not be caught as the
+    // per-operation shortfall a caller might retry after a small top-up.
+    expect(err).not.toBeInstanceOf(InsufficientFundsError);
+    const typed = err as AccountInArrearsError;
+    expect(typed.balanceUsdMicros).toBe(-1_250_000n);
     expect(typed.topUpUrl).toBe('/billing/top-up');
   });
 

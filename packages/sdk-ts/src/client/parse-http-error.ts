@@ -15,6 +15,7 @@
 // older SDKs — consumers either catch the parent class or dispatch on
 // `err.code` directly.
 
+import { AccountInArrearsError } from './account-in-arrears-error';
 import { BatchEmptyError } from './batch-empty-error';
 import { BatchTooLargeError } from './batch-too-large-error';
 import { ForbiddenError } from './forbidden-error';
@@ -42,10 +43,6 @@ import { ValidationFailedError } from './validation-failed-error';
 
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
-}
-
-function asNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 function asProblemErrorEntries(value: unknown): readonly ProblemErrorEntry[] | undefined {
@@ -88,25 +85,26 @@ function toProblemDetails(
   // Heuristic: a real RFC 7807 body has at minimum `code` and `status` or
   // `title`. If neither is present we treat the body as non-conforming.
   const code = asString(b['code']);
-  const status = asNumber(b['status']) ?? httpStatus;
   const title = asString(b['title']);
   if (code === undefined && title === undefined) {
     return synthesiseProblem(httpStatus, requestId);
   }
   const errors = asProblemErrorEntries(b['errors']);
-  // Preserve every top-level field. `code`/`title`/`status` fall back when
-  // the server omitted them; everything else flows through verbatim as
-  // RFC 7807 §3.2 extension members.
+  // Preserve every top-level field. `code`/`title` fall back when the server
+  // omitted them; everything else flows through verbatim as RFC 7807 §3.2
+  // extension members. `status` is always that of the response: a proxy can
+  // change it, and whether a request may be repeated depends on the answer that
+  // came, not on what its body says about another one.
   const base: Record<string, unknown> = {
     ...b,
     // RFC 7807 §4.2: `about:blank` is the default when no type URI is supplied.
     // The client is gateway-agnostic, so it must not invent a vendor-specific
     // problem-type namespace; the machine-readable discriminator is `code`.
     type: asString(b['type']) ?? 'about:blank',
-    title: title ?? `HTTP ${status}`,
-    status,
+    title: title ?? `HTTP ${httpStatus}`,
+    status: httpStatus,
     detail: asString(b['detail']) ?? '',
-    code: code ?? `http-${status}`,
+    code: code ?? `http-${httpStatus}`,
     trace_id: asString(b['trace_id']) ?? requestId ?? '',
   };
   if (errors !== undefined) base['errors'] = errors;
@@ -151,6 +149,12 @@ export function parseHttpError(args: ParseHttpErrorArgs): Label309HttpError {
     case 'insufficient-storage-credit':
     case 'no-funding-grant':
       return new InsufficientFundsError(init);
+    // Arrears is NOT one of them: the account owes money and may publish
+    // nothing at all until the debt is cleared, whatever the operation costs.
+    // It gets its own error carrying the negative balance instead of a
+    // per-operation shortfall.
+    case 'account-in-arrears':
+      return new AccountInArrearsError(init);
     case 'quote-expired':
       return new QuoteExpiredError(init);
     case 'quote-not-found':

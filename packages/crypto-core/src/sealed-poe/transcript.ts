@@ -22,7 +22,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { encodeCanonicalCbor, type CanonicalCborValue } from '../cbor/canonical';
 import { hkdfSha256 } from '../kdf/hkdf';
 
-import { EciesSealedPoeError } from './errors';
+import { assertItemHashes, type ItemHashes } from './content-hashes';
 import type { Mlkem768X25519Slot, SealedKem, X25519Slot } from './wrap';
 
 // Internal domain-separation labels. Each is exact ASCII with no terminator and
@@ -119,19 +119,13 @@ export const CARDANO_POE_PW_NORM_PROFILE = 'cardano-poe-pw-norm-v1' as const;
 //
 //   • MAX_SLOTS — the maximum slot count; an envelope with more slots is
 //     rejected outright.
-//   • MAX_DECODED_ENVELOPE_BYTES — a backstop on the decoded envelope's
-//     aggregate byte size (nonce + slots_mac + every per-slot wire field),
-//     bounding the work even before the slot-count cap would.
+//   • MAX_DECODED_ENVELOPE_BYTES: a backstop on the size of the envelope as
+//     the record carries it: the length of the whole canonical CBOR encoding
+//     of `enc`, map keys and length headers included (see `envelope-size.ts`).
 export const MAX_SLOTS = 1024;
 export const MAX_DECODED_ENVELOPE_BYTES = 65536;
 
 const EMPTY_SALT: Uint8Array = new Uint8Array(0);
-
-// The item's plaintext-hash claim: registered algorithm identifier → digest
-// bytes, exactly as carried in the record body. Both key paths bind this map
-// (via `hashes_hash`) into their commitment, so an envelope spliced onto an
-// item with a different hash claim is rejected before any ciphertext work.
-export type ItemHashes = Readonly<Record<string, Uint8Array>>;
 
 function labelledSha256(prefix: Uint8Array, ...parts: ReadonlyArray<Uint8Array>): Uint8Array {
   let total = prefix.length;
@@ -148,17 +142,13 @@ function labelledSha256(prefix: Uint8Array, ...parts: ReadonlyArray<Uint8Array>)
 
 // SHA-256("cardano-poe-item-hashes-v1" || canonicalEncode(item.hashes)).
 // The hashes map is encoded exactly as it appears in the record body
-// (registry-identifier keys → digest byte strings, canonical key order). An
-// `enc`-bearing item MUST declare at least one content hash — the ciphertext is
-// bound to the plaintext only through that digest — so an empty map is rejected
-// here, on both the producer and the verifier side.
+// (registry-identifier keys → digest byte strings, canonical key order). The map
+// is judged first (`assertItemHashes`), on both the producer and the verifier
+// side: the ciphertext is bound to the plaintext only through these digests, so
+// a map with an unregistered name, a digest of the wrong length, or no entry at
+// all is refused before any key work.
 export function itemHashesHash(hashes: ItemHashes): Uint8Array {
-  if (Object.keys(hashes).length === 0) {
-    throw new EciesSealedPoeError(
-      'ENC_REQUIRES_CONTENT_HASH',
-      'hashes MUST carry at least one content-hash entry',
-    );
-  }
+  assertItemHashes(hashes);
   return labelledSha256(CARDANO_POE_ITEM_HASHES_PREFIX, encodeCanonicalCbor(hashes));
 }
 

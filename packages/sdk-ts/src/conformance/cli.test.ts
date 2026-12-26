@@ -1,152 +1,121 @@
-// Unit tests for the conformance CLI dispatcher.
+// The conformance command as a function: what it prints and the exit code it
+// returns, with the real verifier behind it and a scripted explorer.
 
-import { describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 
-import { parseArgs, run } from './cli';
+import { describe, expect, it } from 'vitest';
 
-// Mock `verifyTx` so the CLI's exit-code branches are exercised without
-// actually reaching out to Koios. We stub the verifier module at the import
-// boundary using vi.hoisted + vi.mock.
-const verifyTxMock = vi.hoisted(() => vi.fn());
-vi.mock('../verifier/index.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../verifier/index')>();
-  return {
-    ...actual,
-    verifyTx: verifyTxMock,
-  };
-});
+import { sha256 } from '@cardanowall/crypto-core/hash';
 
-function makeIO(): {
-  stdout: string[];
-  stderr: string[];
-  io: { stdout: (s: string) => void; stderr: (s: string) => void };
-} {
-  const stdout: string[] = [];
-  const stderr: string[] = [];
-  return {
-    stdout,
-    stderr,
-    io: {
-      stdout: (s) => stdout.push(s),
-      stderr: (s) => stderr.push(s),
-    },
-  };
+import { carry, koios, network, txCarrying, utf8 } from '../../tests/_support/records';
+import { run } from './cli';
+
+const recorded = carry({ items: [{ hashes: { 'sha2-256': sha256(utf8('exact bytes')) } }] });
+const GATEWAY = 'https://koios.example/api/v1';
+
+async function command(args: ReadonlyArray<string>, net = network()) {
+  const out: string[] = [];
+  const err: string[] = [];
+  const code = await run(args, {
+    stdout: (text) => out.push(text),
+    stderr: (text) => err.push(text),
+    fetchOutbound: net.transport,
+  });
+  return { code, stdout: out.join(''), stderr: err.join(''), asked: net.asked };
 }
 
-const VALID_TX = 'a'.repeat(64);
+const reportOf = (stdout: string) => JSON.parse(stdout) as { verdict: string; txHash: string };
 
-function fakeReport(overrides: Record<string, unknown>): unknown {
-  return {
-    verdict: 'valid',
-    exitCode: 0,
-    txHash: VALID_TX,
-    profile: 'recipient-sealed',
-    network: 'cardano:mainnet',
-    confirmationDepth: 100,
-    confirmationThreshold: 15,
-    block_time: 1700000000,
-    issues: [],
-    items: [],
-    merkle: [],
-    auditTrail: [],
-    ...overrides,
-  };
-}
-
-describe('parseArgs', () => {
-  it('extracts tx hash as first positional', () => {
-    const out = parseArgs([VALID_TX]);
-    expect(out.txHash).toBe(VALID_TX);
-  });
-
-  it('rejects unknown flag', () => {
-    const out = parseArgs(['--bogus']);
-    expect(out.error).toMatch(/unknown flag/);
-  });
-
-  it('parses --gateway URLs (repeatable)', () => {
-    const out = parseArgs([VALID_TX, '--gateway', 'http://g1', '--gateway', 'http://g2']);
-    expect(out.gateways).toEqual(['http://g1', 'http://g2']);
-  });
-
-  it('parses --threshold as integer', () => {
-    const out = parseArgs([VALID_TX, '--threshold', '30']);
-    expect(out.threshold).toBe(30);
-  });
-
-  it('rejects non-integer --threshold', () => {
-    const out = parseArgs([VALID_TX, '--threshold', '1.5']);
-    expect(out.error).toMatch(/non-negative integer/);
-  });
-
-  it('captures --help / --version flags', () => {
-    expect(parseArgs(['--help']).showHelp).toBe(true);
-    expect(parseArgs(['--version']).showVersion).toBe(true);
-  });
-});
-
-describe('run — exit codes', () => {
-  it('exits 0 on valid verdict', async () => {
-    verifyTxMock.mockResolvedValueOnce(fakeReport({ verdict: 'valid', exitCode: 0 }));
-    const { io, stdout } = makeIO();
-    const code = await run([VALID_TX], io);
+describe('the exit code is the verdict', () => {
+  it('0: a record that is valid, with its report as JSON on standard output', async () => {
+    const { code, stdout, stderr } = await command([recorded.txHash], network(koios(recorded)));
     expect(code).toBe(0);
-    expect(stdout.join('')).toContain('"verdict": "valid"');
+    expect(reportOf(stdout)).toMatchObject({ verdict: 'valid', txHash: recorded.txHash });
+    expect(stderr).toBe('');
   });
 
-  it('exits 1 on integrity failure', async () => {
-    verifyTxMock.mockResolvedValueOnce(fakeReport({ verdict: 'failed', exitCode: 1 }));
-    const { io } = makeIO();
-    expect(await run([VALID_TX], io)).toBe(1);
+  it('1: a transaction that carries no record', async () => {
+    const bare = txCarrying(null);
+    const { code, stdout } = await command([bare.txHash], network(koios(bare)));
+    expect(code).toBe(1);
+    expect(reportOf(stdout).verdict).toBe('failed');
   });
 
-  it('exits 2 on an unverifiable verdict', async () => {
-    verifyTxMock.mockResolvedValueOnce(fakeReport({ verdict: 'unverifiable', exitCode: 2 }));
-    const { io } = makeIO();
-    expect(await run([VALID_TX], io)).toBe(2);
+  it('2: no explorer answered', async () => {
+    const { code, stdout } = await command([recorded.txHash]);
+    expect(code).toBe(2);
+    expect(reportOf(stdout).verdict).toBe('unverifiable');
   });
 
-  it('exits 3 on pending verdict', async () => {
-    verifyTxMock.mockResolvedValueOnce(fakeReport({ verdict: 'pending', exitCode: 3 }));
-    const { io } = makeIO();
-    expect(await run([VALID_TX], io)).toBe(3);
+  it('3: a transaction that is not deep enough yet', async () => {
+    const { code, stdout } = await command([recorded.txHash], network(koios(recorded, 3)));
+    expect(code).toBe(3);
+    expect(reportOf(stdout).verdict).toBe('pending');
+  });
+});
+
+describe('the flags reach the verifier', () => {
+  it('--threshold lowers the depth a transaction needs', async () => {
+    const { code } = await command(
+      [recorded.txHash, '--threshold', '3', '--json'],
+      network(koios(recorded, 3)),
+    );
+    expect(code).toBe(0);
   });
 
-  it('exits 4 when tx-hash is missing', async () => {
-    const { io, stderr } = makeIO();
-    const code = await run([], io);
+  it('--gateway names the explorers that are asked, in order', async () => {
+    const second = 'https://second.example/api/v1';
+    const { code, asked } = await command(
+      [recorded.txHash, '--gateway', GATEWAY, '--gateway', second],
+      network(koios(recorded, 50, second)),
+    );
+    expect(code).toBe(0);
+    expect(asked).toEqual([
+      `${GATEWAY}/tx_cbor`,
+      `${second}/tx_cbor`,
+      `${second}/tx_info`,
+      `${second}/tip`,
+    ]);
+  });
+});
+
+describe('4: the command itself failed', () => {
+  it.each([
+    ['no transaction hash', []],
+    ['a hash that is not 64 hexadecimal characters', ['not-a-hash']],
+    ['an unknown flag', ['--bogus', recorded.txHash]],
+    ['a second positional argument', [recorded.txHash, recorded.txHash]],
+    ['a threshold that is not a whole number', [recorded.txHash, '--threshold', '1.5']],
+    ['a threshold past what the verifier counts', [recorded.txHash, '--threshold', '4294967296']],
+    ['a flag without its value', [recorded.txHash, '--gateway']],
+    ['a gateway that is not an http address', [recorded.txHash, '--gateway', 'ftp://x.example']],
+  ])('%s', async (_what, args) => {
+    const { code, stdout, stderr, asked } = await command(args, network(koios(recorded)));
     expect(code).toBe(4);
-    expect(stderr.join('')).toMatch(/tx-hash.*required/i);
+    // No report, and nothing was asked: the failure is said on standard error.
+    expect(stdout).toBe('');
+    expect(stderr).not.toBe('');
+    expect(asked).toEqual([]);
+  });
+});
+
+describe('--help and --version', () => {
+  it('print to standard output, ask nothing and exit 0', async () => {
+    for (const flag of ['--help', '-h', '--version', '-V']) {
+      const { code, stdout, stderr, asked } = await command([flag]);
+      expect(code).toBe(0);
+      expect(stdout).not.toBe('');
+      expect(stderr).toBe('');
+      expect(asked).toEqual([]);
+    }
   });
 
-  it('exits 4 when tx-hash is malformed', async () => {
-    const { io, stderr } = makeIO();
-    const code = await run(['not-a-hex'], io);
-    expect(code).toBe(4);
-    expect(stderr.join('')).toMatch(/invalid tx-hash/i);
-  });
-
-  it('exits 4 on unknown flag', async () => {
-    const { io } = makeIO();
-    expect(await run(['--bogus', VALID_TX], io)).toBe(4);
-  });
-
-  it('exits 4 when verifyTx throws (host runtime failure, not record-attributable)', async () => {
-    verifyTxMock.mockRejectedValueOnce(new Error('runtime down'));
-    const { io, stderr } = makeIO();
-    expect(await run([VALID_TX], io)).toBe(4);
-    expect(stderr.join('')).toMatch(/verifier error/);
-  });
-
-  it('--version exits 0 and prints version', async () => {
-    const { io, stdout } = makeIO();
-    expect(await run(['--version'], io)).toBe(0);
-    expect(stdout.join('')).toMatch(/cardanowall-sdk-conformance/);
-  });
-
-  it('--help exits 0 and prints usage', async () => {
-    const { io, stdout } = makeIO();
-    expect(await run(['--help'], io)).toBe(0);
-    expect(stdout.join('')).toMatch(/Usage:/);
+  it('name the version of the package', async () => {
+    const manifest = JSON.parse(
+      readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+    ) as { version: string };
+    expect((await command(['--version'])).stdout).toBe(
+      `cardanowall-sdk-conformance ${manifest.version}\n`,
+    );
   });
 });
